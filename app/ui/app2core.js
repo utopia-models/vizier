@@ -724,7 +724,9 @@ $("p-tscript").addEventListener("click", ev => { const x = ev.target.closest && 
 let scriptGen = 0;
 async function loadTscript() {
   const P = panel.tscript, g = scriptGen;
-  if (LQ.ready || LOCAL) return;   // the local queue (the worker, once started) owns the screen: a script drawn from the file would be one the first Next cannot move from
+  if (LQ.ready || (LOCAL && !(LQ.whole && !LQ.rows.size))) return;   // the local queue (the worker, once started) owns the screen: a script drawn from the file would be one the first Next cannot move from
+  // ...except an EMPTY queue (the whole queue arrived with no script in it): the speaker-script file, never a blank screen (the smoke
+  // test's server holds only that file; UTO-14403). The first script that reaches the queue takes the screen over (applyDelta -> showLocal).
   await readPanel("tscript", "speaker-script", m => ({ sections: [], error: m }));
   if (g !== scriptGen) { P.data = queueShown; return; }
   if (mode === "tscript") { if (P.data && P.data.title) { drawHdr(P.data); keep("script", P.data); } drawTscript(); reportTs(); }
@@ -767,7 +769,7 @@ function showScript(d) {
 // ({cid, id}: the server de-duplicates by cid). Ra owns content and order (REDO last, otherwise newest posted first); this laptop owns the cursor.
 // The script on screen is PINNED: a delta never swaps it (a newer text only shows "newer script ready"); Next reads the order's head at the moment of the press.
 // Header: "4 of 82" + To record / Recorded / Redo: his place among every script not yet sent (playlist-style position, as YouTube / Spotify show "3 / 81"); a new script just grows the total.
-const LQ = { rows: new Map(), order: [], rev: -1, cur: null, shownRow: null, shown: new Set(), hist: [], base: null, ready: false, newer: false, seenAt: 0 };
+const LQ = { rows: new Map(), order: [], rev: -1, cur: null, shownRow: null, shown: new Set(), hist: [], base: null, ready: false, newer: false, seenAt: 0, whole: false };
 let outbox = [], cidN = 0, qw = null;
 let LOCAL = !!(window.indexedDB && window.Worker);   // the local-first path owns the screen from the first tick: the file-reading pollers stay quiet (false again if the worker cannot start)
 const IDB = () => new Promise((res, rej) => { const o = indexedDB.open("vizier-lq", 1); o.onupgradeneeded = () => { o.result.createObjectStore("rows", { keyPath: "id" }); o.result.createObjectStore("meta"); }; o.onsuccess = () => res(o.result); o.onerror = () => rej(o.error); });
@@ -838,7 +840,7 @@ function applyDelta(d) {   // a pull from the worker: rows and order only. The c
     LQ.rows.set(r.id, r);
   }
   const keep = new Set(d.order); if (!d.partial) for (const id of LQ.rows.keys()) if (!keep.has(id)) LQ.rows.delete(id);
-  LQ.order = d.order; if (!d.partial) LQ.rev = d.rev;
+  LQ.order = d.order; if (!d.partial) { LQ.rev = d.rev; LQ.whole = true; }   // whole: the worker has the server's whole queue (maybe empty)
   if (!LQ.base && !d.partial) lockBase();   // the base is locked on a whole queue, never on the head-first partial
   const cur = LQ.cur && LQ.rows.get(LQ.cur);
   if (LQ.cur && LQ.shownRow && cur && cur.sha !== LQ.shownRow.sha) LQ.newer = true;   // newer text for the script on screen: told, never swapped

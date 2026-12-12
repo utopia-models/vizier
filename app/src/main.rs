@@ -291,6 +291,16 @@ fn main() {
         b = b.plugin(keyboard_shortcuts());
     }
     b.setup(move |app| {
+            if smoke() {
+                // The smoke test's server is 127.0.0.1:<port> (an ssh -R tunnel), and with no bundled copy of the UI
+                // (UTO-14403) the window loads that server's /ui/app.html: grant it remote.json's permissions, loopback
+                // only and only in --smoke (a normal launch keeps Ra's one https origin).
+                let mut cap: serde_json::Value = serde_json::from_str(include_str!("../capabilities/remote.json"))?;
+                cap["identifier"] = "smoke-loopback".into();
+                cap["remote"] = serde_json::json!({ "urls": ["http://127.0.0.1:*/*", "http://localhost:*/*"] });
+                cap.as_object_mut().map(|o| o.remove("$schema"));
+                app.add_capability(cap.to_string())?;
+            }
             let w = app.get_webview_window("main").expect("main window");
             place(&w);
             w.set_content_protected(true)?;

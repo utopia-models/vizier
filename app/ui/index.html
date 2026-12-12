@@ -7,8 +7,9 @@
      full-window "Can't reach Ra, reconnecting" screen and tries again every 4 s, and moves on the moment Ra answers.
        1. <ui> = ?ui= · the app's config "ui" (vizier.json / config.json, main.rs `config`) · an https "server" in that config
           or the saved setting (localStorage vizier.server) · https://ra.tail4016d7.ts.net:8448
-          (the one origin app/capabilities/remote.json lets call the app's commands). "ui": "bundled" (the old smoke-test
-          switch) no longer names anything and is ignored.
+          (the one origin app/capabilities/remote.json lets call the app's commands). "ui": "bundled" (the smoke test's
+          switch) means the config's own "server" and its /ui/app.html, no Expo (main.rs lets loopback call the app's
+          commands in --smoke only).
        2. GET <ui>/health answers ok with a ui -> the Expo web build at <ui>/app/ when it answers HTML (?expo=0, "expo": false
           or localStorage vizier.expo=0 opt out), else <ui>/ui/app.html.
        3. Otherwise: the reconnecting screen, a new try every 4 s (and on "Try now", and when Windows says the network is back).
@@ -43,8 +44,11 @@
   try { if (window.__TAURI__) cfg = (await window.__TAURI__.core.invoke("config")) || {}; } catch (e) { console.error(e); }
   let saved = ""; try { saved = localStorage.getItem("vizier.server") || ""; } catch {}
   const https = [cfg.server, saved].find(s => /^https:/.test(s || ""));   // an https server setting is the UI origin too
-  const pick = [Q.get("ui"), cfg.ui].find(s => s && s !== "bundled");      // "bundled" is gone (no copy of the UI ships in the exe)
-  const ui = (pick || https || "https://ra.tail4016d7.ts.net:8448").replace(/\/+$/, "");
+  // "bundled" (the smoke test's switch, scripts/smoke/smoke.py) no longer has a copy in the exe to open: it now means the
+  // served app.html of the config's own "server" (the smoke server, http://127.0.0.1:<port>), never Expo, never Ra.
+  const bundled = cfg.ui === "bundled" && /^https?:\/\//.test(cfg.server || "");
+  const pick = [Q.get("ui"), cfg.ui].find(s => s && s !== "bundled");
+  const ui = (pick || (bundled ? cfg.server : "") || https || "https://ra.tail4016d7.ts.net:8448").replace(/\/+$/, "");
   const EVERY = 4000;   // the check asks for a retry every 3-5 s
   const log = m => { try { console.log(new Date().toISOString() + " loader: " + m); } catch {} };
   const get = p => fetch(ui + p, { cache: "no-store", signal: AbortSignal.timeout(3500) });
@@ -58,6 +62,7 @@
     // One view (card 1a3fc5c7, "One Expo codebase"): the Expo web build the server serves at /app/ is the same app as the phone's.
     let expo = Q.get("expo"); if (expo === null) { try { expo = localStorage.getItem("vizier.expo"); } catch {} }
     if (expo === null && cfg.expo !== undefined) expo = String(cfg.expo);
+    if (bundled && Q.get("expo") === null) expo = "0";   // the smoke test drives app.html (window.vizierPanels)
     if (expo !== "0" && expo !== "false") {
       try {
         const r = await get("/app/");
