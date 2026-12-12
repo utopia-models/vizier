@@ -55,8 +55,8 @@ def test_slug_never_ends_in_dash(clean):
 
 
 def test_client_names_and_venues_from_config(clean):
-    assert cp.decide("Call with Dana")["mode"] == "notes-only"
-    assert cp.decide("Call with Corey")["mode"] == "notes-only"          # no tenant's contacts are built in
+    assert cp.decide("Call with Dana")["mode"] == "full"  # UTO-15738: default is full
+    assert cp.decide("Call with Corey")["mode"] == "full"
     clean.setenv("VIZIER_CLIENT_NAMES", "Dana, Omar")
     clean.setenv("VIZIER_INTERVIEW_VENUES", "HireCo")
     assert cp.decide("Call with Dana")["mode"] == "full"

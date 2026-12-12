@@ -21,6 +21,13 @@ With `VIZIER_MEDIA=local` (the default) there is no media server and no room: a 
 never joins an agent's voice room; the old talk room (talk.js, Alt+E / Alt+M, `/talk/*`) and the raw-PCM
 `calls_cap.py` capture are deleted.
 
+## Per-call assistance setting
+
+Every started call defaults to `full` (cards). Where the invite bars AI (`callpolicy.bars_ai`: title, brief or calendar
+description), the default is `off`. `callpolicy.decide()` takes the person's choice: lowering (full, listen only, off)
+is always allowed; raising above the default only with a one-line notice the person was shown, which the server logs.
+A raise without a notice leaves the default in place. This is a product setting, not a fleet rule.
+
 ## Rules the server keeps
 
 - **A line has a side.** `me` is the person using Eagle Live; `them` is everyone else. Sides come from whatever posted the line, never from guessing who is talking.

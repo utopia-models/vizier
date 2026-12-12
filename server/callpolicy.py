@@ -1,7 +1,7 @@
 """T8 call policy: the mode a call gets, the ask detector, and the build-job spec an ask becomes (UTO-11766).
 
 Modes: full (cards + build lane), listen+build, notes-only, off. Pure functions; vizier.py wires them to /calls/policy and /calls/ask.
-Interviews and assessments that bar AI are always `off` (checked first, no override); client/prospect contacts default to `full`.
+Every started call defaults to `full`; where the invite bars AI (bars_ai) the default is `off`. The user lowers freely and raises only with a logged one-line notice.
 
 Tenant settings (UTO-12635): nothing here names one company's domain, contacts or build lane. Read at call time from the
 environment (or `vizier.env` through `vizier.py --config`):
@@ -16,9 +16,12 @@ environment (or `vizier.env` through `vizier.py --config`):
   VIZIER_INTERVIEW_VENUES  extra comma-separated venue names whose calls are always `off`.
 """
 import importlib.util
+import logging
 import os
 import re
 from pathlib import Path
+
+log = logging.getLogger("callpolicy")
 
 MODES = ("full", "listen+build", "notes-only", "off")
 INTERVIEW_RE = re.compile(r"\bAI[\s_-]*interview\b|\b(alignerr|micro1|mercor|braintrust|terac)\b|\bno[\s-]+AI\b|\bassessment\b", re.I)
@@ -114,18 +117,35 @@ def bars_ai(*texts) -> bool:
     return bool(text) and bool(NO_AI_RE.search(text) or _any_word(_words("VIZIER_INTERVIEW_VENUES"), text))
 
 
-def decide(title="", contact="", regions=(), requested=None) -> dict:
-    """The call's mode and why. `requested` (a person's choice) can only lower a client call, never raise an interview."""
-    text = f"{title} {contact}"
+def _default_mode(text: str) -> tuple[str, str]:
+    """The per-call setting's default: `off` where the call's own text bars AI (bars_ai), `full` (cards) otherwise."""
     if INTERVIEW_RE.search(text) or bars_ai(text):
-        return {"mode": "off", "why": "interview or assessment venue: AI is barred", "consent_line": None}
-    mode = "full" if CLIENT_RE.search(text) or _any_word(_words("VIZIER_CLIENT_NAMES"), text) else "notes-only"
-    if requested in MODES and MODES.index(requested) >= MODES.index(mode if mode in MODES else "full"):
-        mode = requested
-    elif requested == "off":
-        mode = "off"
+        return "off", "invite bars AI: default is off"
+    return "full", "default for a started call (cards)"
+
+
+def decide(title="", contact="", regions=(), requested=None, notice=None) -> dict:
+    """The call's per-call assistance setting (full = cards, listen+build / notes-only = listen only, off) and why.
+    Default: `full`, or `off` where bars_ai() says the call bars AI. `requested` (the person's choice) may lower freely;
+    it raises above the default only with `notice` (the one-line notice the person was shown), which is logged. A raise
+    without a notice is ignored and the default stands."""
+    text = f"{title} {contact}"
+    default, why = _default_mode(text)
+    mode, path = default, "default"
+    if requested in MODES and requested != default:
+        if MODES.index(requested) > MODES.index(default):
+            mode, path, why = requested, "lowered", f"lowered by the user from {default}"
+        elif str(notice or "").strip():
+            mode, path, why = requested, "raised", f"raised by the user from {default} after notice"
+            log.warning("call assistance raised %s -> %s for %r; notice: %s", default, requested,
+                        str(title)[:80], " ".join(str(notice).split())[:200])
+        else:
+            why = f"raise to {requested} refused: no notice acknowledged; default {default} stands"
+            path = "raise_refused"
     allp = sorted({str(r).upper() for r in regions} & ALL_PARTY)
-    return {"mode": mode, "why": "client/prospect contact" if mode == "full" else f"default for this contact ({mode})",
+    return {"mode": mode, "default": default, "path": path, "why": why,
+            "raise_notice": f"This call bars AI. Turning {requested} on is your choice and is logged." if path == "raise_refused" and default == "off" else
+                            (f"Raising to {requested} is logged." if path == "raise_refused" else None),
             "consent_line": CONSENT_LINE if allp and mode != "off" else None, "all_party": allp}
 
 

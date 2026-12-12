@@ -24,3 +24,16 @@ def test_ask_becomes_capped_job():
     assert not cp.detect_ask("Thanks, see you Tuesday.")
     j = cp.build_job("could it build a dashboard?", "Corey Thomas", "c1")
     assert j["cap_usd"] == 25 and j["kind"] == "build" and j["sandbox"].startswith("corey-thomas-c1.")
+
+
+def test_decide_three_paths(caplog):
+    """UTO-15738: default / lowered / raised-after-notice."""
+    d = cp.decide("Call with Dana")
+    assert d["mode"] == "full" and d["path"] == "default"
+    assert cp.decide("Call with Dana", requested="notes-only")["mode"] == "notes-only"      # lower freely
+    assert cp.decide("Call with Dana", requested="off")["path"] == "lowered"
+    assert cp.decide("no AI allowed", requested="full")["mode"] == "off"                    # raise w/o notice refused
+    assert cp.decide("no AI allowed", requested="full")["path"] == "raise_refused"
+    with caplog.at_level("WARNING", logger="callpolicy"):
+        r = cp.decide("no AI allowed", requested="full", notice="Cards on; you chose this.")
+    assert r["mode"] == "full" and r["path"] == "raised" and "Cards on" in caplog.text
