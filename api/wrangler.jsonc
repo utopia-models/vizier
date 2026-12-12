@@ -1,0 +1,21 @@
+// Eagle Live backend: waitlist, Stripe Checkout, Stripe webhook. Deploy: `cd api && npx wrangler@4 deploy` with CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID
+// (Infisical fleet-infra CF_API_TOKEN_UTOPIA, CF_ACCOUNT_ID_UTOPIA). Secrets (never in this repo): STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET, WAITLIST_ADMIN_TOKEN
+// via `npx wrangler@4 secret put <NAME>`. The page at eagle-live.utopiamodels.ai is served by another worker; these routes take /api/* and /checkout.
+{
+  "name": "eagle-live-api",
+  "main": "worker.js",
+  "compatibility_date": "2026-10-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "routes": [
+    { "pattern": "eagle-live.utopiamodels.ai/api/*", "zone_name": "utopiamodels.ai" },
+    { "pattern": "eagle-live.utopiamodels.ai/checkout*", "zone_name": "utopiamodels.ai" }
+  ],
+  // EAGLE_LIVE_PRICE_ID: the Stripe TEST-mode $49/user/month price (product "Eagle Live", prod_VnRMhIGjRPb3KJ; metadata stream=utopia product=eagle-live).
+  // Live goes on after the first waitlist row (Tyler 12-11): set STRIPE_SECRET_KEY to the live key, create the live price, put its id here, redeploy.
+  "vars": { "EAGLE_LIVE_PRICE_ID": "price_1UlqUFACYi37BPzC4lXl3IVj" },
+  // WAITLIST: the Waitlist class of the eagleeye-site worker (eagleeye.sh), one table for every product. SUBS: Stripe subscription rows, ours.
+  "durable_objects": { "bindings": [{ "name": "WAITLIST", "class_name": "Waitlist", "script_name": "eagleeye-site" }, { "name": "SUBS", "class_name": "Subscriptions" }] },
+  "migrations": [{ "tag": "v1-subscriptions", "new_sqlite_classes": ["Subscriptions"] }],
+  "observability": { "enabled": true }
+}

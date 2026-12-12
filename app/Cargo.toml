@@ -24,7 +24,7 @@ self-replace = "1"
 [target.'cfg(windows)'.dependencies]
 # the same webview2-com wry is built on (Cargo.lock), for the camera/mic PermissionRequested handler
 webview2-com = "0.39"
-# the same windows crate webview2-com 0.39 uses; Shell + Com for the selftest's CapturePreview PNG
+# the same windows crate webview2-com 0.39 uses (0.62; a bump to 0.101 alone broke the build, E0277 IStream: move it together with webview2-com); Shell + Com for the selftest's CapturePreview PNG
 windows = { version = "0.62", features = ["Win32_UI_Shell", "Win32_System_Com"] }
 
 [features]

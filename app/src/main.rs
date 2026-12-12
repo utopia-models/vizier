@@ -112,7 +112,8 @@ fn win_ctl(app: tauri::AppHandle, action: String) -> Result<bool, String> {
             app.run_on_main_thread(move || resize_loop(&w2, ht)).map_err(|e| e.to_string())?;
             Ok(false)
         }
-        "interact" => { set_interact(&app, !INTERACT.load(Ordering::SeqCst)); Ok(INTERACT.load(Ordering::SeqCst)) }
+        // The page's Interact button: the click already gave the window the mouse, so no set_focus (UTO-15593).
+        "interact" => { set_interact(&app, !INTERACT.load(Ordering::SeqCst), false); Ok(INTERACT.load(Ordering::SeqCst)) }
         // The click-through state: true = Interact mode (the whole window is clickable).
         "state" => Ok(INTERACT.load(Ordering::SeqCst)),
         // The pin button no longer toggles: a click only re-asserts topmost (it cannot be turned off from the page).
@@ -125,13 +126,35 @@ fn win_ctl(app: tauri::AppHandle, action: String) -> Result<bool, String> {
 }
 
 /// Put the window back at the top of the topmost band (HWND_TOPMOST): another topmost window, or a click on the browser,
-/// must never leave Vizier behind it. Drop and set again so Windows re-stacks it above the others in the band.
+/// must never leave Vizier behind it. One SetWindowPos(HWND_TOPMOST, SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOSIZE) re-stacks it
+/// above the others in the band WITHOUT activating it (UTO-15593). It used to drop TOPMOST and set it again
+/// (set_always_on_top(false) then (true)) on every blur: that re-stack could activate Vizier, so the browser lost the
+/// caret to it in the middle of a call (the focus steal), and each pair was two synchronous UI-thread round trips.
 fn reassert_top(w: &WebviewWindow) {
     if !want_top() || w.is_minimized().unwrap_or(false) || !w.is_visible().unwrap_or(true) {
         return;
     }
-    let _ = w.set_always_on_top(false);
-    let _ = w.set_always_on_top(true);
+    top_no_activate(w);
+}
+
+#[cfg(windows)]
+fn top_no_activate(w: &WebviewWindow) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetWindowPos(h: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+    }
+    const HWND_TOPMOST: isize = -1;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    let Ok(h) = w.hwnd() else { return };
+    unsafe { SetWindowPos(h.0 as isize, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE) };
+}
+#[cfg(not(windows))]
+fn top_no_activate(w: &WebviewWindow) {
+    if !w.is_always_on_top().unwrap_or(false) {
+        let _ = w.set_always_on_top(true);
+    }
 }
 
 fn remember_rect(w: &WebviewWindow) {
@@ -217,6 +240,10 @@ fn main() {
             exclude_all_now();
             let keep = w.clone();
             let keep_app = app.handle().clone();
+            // Was the window on screen (shown, not minimized) at the last tick: keep_rendering runs on the change to on-screen
+            // (a restore or re-show is when WebView2 is left marked invisible), not on every tick (UTO-15593).
+            let mut was_on_screen = true;
+            let mut ticks: u32 = 0;
             std::thread::spawn(move || loop {
                 std::thread::sleep(std::time::Duration::from_secs(2));
                 sync_plain_keys(&keep_app);
@@ -226,6 +253,9 @@ fn main() {
                 exclude_all(&keep);
                 // Only a window hidden by Alt+V / the tray is left alone; a minimized one (Win+D) is brought back (park.rs).
                 let hidden = !keep.is_visible().unwrap_or(true);
+                if hidden {
+                    was_on_screen = false;
+                }
                 match park::keep(park::parked_for(std::time::Instant::now()), hidden) {
                     park::Keep::Leave => continue,
                     park::Keep::Unpark => park::set_parked(None),
@@ -233,19 +263,31 @@ fn main() {
                 }
                 // A minimized window is the reader's choice now (the taskbar button restores it): leave it.
                 if keep.is_minimized().unwrap_or(false) {
+                    was_on_screen = false;
                     continue;
                 }
+                let mut drift = !was_on_screen;
                 if !keep.is_visible().unwrap_or(true) {
                     let _ = keep.set_content_protected(true);
                     let _ = keep.show();
                     force_show(&keep);
                     exclude_all(&keep);
+                    drift = true;
                 }
+                was_on_screen = true;
+                // Topmost only when it drifted, and without activating the window (top_no_activate, never a set_focus).
                 if want_top() && !keep.is_always_on_top().unwrap_or(false) {
-                    let _ = keep.set_always_on_top(true);
+                    top_no_activate(&keep);
                 }
+                // WebView2 visibility: on a change to on-screen, and a read-only check every 30 s as a backstop.
+                ticks = ticks.wrapping_add(1);
                 #[cfg(windows)]
-                keep_rendering(&keep);
+                {
+                    if drift || ticks % 15 == 0 {
+                        keep_rendering(&keep);
+                    }
+                }
+                let _ = (drift, ticks);
             });
             #[cfg(windows)]
             grant_media(&w);
@@ -397,7 +439,8 @@ fn hotkey(app: &tauri::AppHandle, name: &str) {
                 park::Toggle::Show => show_window(app),
             }
         }
-        "alt+c" => set_interact(app, !INTERACT.load(Ordering::SeqCst)),
+        // The interact key (Alt+C, or the tray's "Interact (Alt+C)"): the one path that takes the keyboard focus.
+        "alt+c" => set_interact(app, !INTERACT.load(Ordering::SeqCst), true),
         "mv-left" => nudge(&w, -80, 0),
         "mv-right" => nudge(&w, 80, 0),
         "mv-up" => nudge(&w, 0, -80),
@@ -518,10 +561,48 @@ fn capture_preview(w: &WebviewWindow, path: std::path::PathBuf) {
 }
 
 /// WDA_EXCLUDEFROMCAPTURE on every visible top-level window of this process whose affinity is not already that (read
-/// first, write only on drift: #12581). Queued onto the UI thread, the thread that owns the windows.
+/// first, write only on drift: #12581). The read (EnumWindows + GetWindowDisplayAffinity) runs on the caller's thread;
+/// only a window that drifted queues the write onto the UI thread, the thread that owns the windows, so the 2 s check and
+/// every focus/resize no longer post work to the thread that paints the WebView (UTO-15593).
 fn exclude_all(w: &WebviewWindow) {
-    let _ = w.run_on_main_thread(exclude_all_now);
+    if exclusion_drifted() {
+        let _ = w.run_on_main_thread(exclude_all_now);
+    }
 }
+
+/// Is any visible top-level window of this process NOT excluded from capture (read only, any thread).
+#[cfg(windows)]
+fn exclusion_drifted() -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumWindows(f: extern "system" fn(isize, isize) -> i32, l: isize) -> i32;
+        fn GetWindowThreadProcessId(h: isize, pid: *mut u32) -> u32;
+        fn IsWindowVisible(h: isize) -> i32;
+        fn GetWindowDisplayAffinity(h: isize, aff: *mut u32) -> i32;
+    }
+    // (this process id, drifted) handed to the callback by pointer: two threads may check at once.
+    struct Seek { me: u32, drifted: bool }
+    extern "system" fn each(h: isize, l: isize) -> i32 {
+        let seek = unsafe { &mut *(l as *mut Seek) };
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(h, &mut pid);
+            if pid == seek.me && IsWindowVisible(h) != 0 {
+                let mut a = 0u32;
+                if GetWindowDisplayAffinity(h, &mut a) == 0 || a != 0x11 {
+                    seek.drifted = true;
+                    return 0;
+                }
+            }
+        }
+        1
+    }
+    let mut seek = Seek { me: std::process::id(), drifted: false };
+    unsafe { EnumWindows(each, &mut seek as *mut Seek as isize) };
+    seek.drifted
+}
+#[cfg(not(windows))]
+fn exclusion_drifted() -> bool { false }
 
 #[cfg(windows)]
 fn exclude_all_now() {
@@ -633,7 +714,9 @@ fn show_window(app: &tauri::AppHandle) {
     let _ = w.show();
     force_show(&w);
     exclude_all(&w);
-    let _ = w.set_always_on_top(want_top());
+    if !want_top() && w.is_always_on_top().unwrap_or(false) {
+        let _ = w.set_always_on_top(false);
+    }
     reassert_top(&w);
     sync_plain_keys(app);
 }
@@ -645,10 +728,12 @@ fn nudge(w: &WebviewWindow, dx: i32, dy: i32) {
 }
 
 /// Interact mode: the whole window is clickable. Tells the page through window.vizierInteract(bool).
-fn set_interact(app: &tauri::AppHandle, on: bool) {
+/// `key` = the user pressed the interact key (Alt+C): only then does Vizier take the keyboard focus; nothing else in
+/// this app calls set_focus, so a live call's browser keeps its caret (UTO-15593).
+fn set_interact(app: &tauri::AppHandle, on: bool, key: bool) {
     let was = INTERACT.swap(on, Ordering::SeqCst);
     if let Some(w) = app.get_webview_window("main") {
-        if on { let _ = w.set_focus(); }
+        if on && key { let _ = w.set_focus(); }
         let _ = w.eval(&format!("window.vizierInteract&&window.vizierInteract({on})"));
     }
     if was != on { hit_tick(app); }

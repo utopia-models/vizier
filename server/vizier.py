@@ -50,6 +50,7 @@ from pathlib import Path
 
 from aiohttp import web
 
+import auth
 import obsws
 import player
 import practice
@@ -57,8 +58,10 @@ import callrec
 import callrooms
 import calendar_view
 import session_data
+import session_rundown
 import livecoach
 import practice_live
+import item_context
 from prepgen import profile as prof, generate as pgen
 
 HERE = Path(__file__).resolve().parent
@@ -201,10 +204,11 @@ def new_call_id() -> str:
 # ---------- auth + body helpers ----------
 
 def authorized(req) -> bool:
+    """The display API (VIZIER_TOKEN, a shared bearer for the app); a user's own write token is accepted too."""
     if not TOKEN:
         return True
     got = req.headers.get("Authorization", "").removeprefix("Bearer ").strip()
-    return hmac.compare_digest(got, TOKEN)
+    return hmac.compare_digest(got, TOKEN) or write_allowed(req)
 
 
 async def body(req) -> dict:
@@ -1220,7 +1224,7 @@ async def profile_get(req):
 async def profile_put(req):
     """PUT /profile?user= (write secret): validate and store the whole profile."""
     if not write_allowed(req):
-        return bad("writes need the X-Vizier-Write secret", 403)
+        return bad("writes need a Vizier write token (or the shared write secret)", 403)
     try:
         p = prof.from_dict(await req.json(), _user(req))
     except ValueError as e:
@@ -1245,7 +1249,7 @@ async def _gen_job(jid: str, p, job):
 async def prep_generate(req):
     """POST /prep/generate (write secret) {company, role, venue?, post_text?, research?, when?, format?, user?} -> 202 {job}. Poll GET /prep/generate/<job>."""
     if not write_allowed(req):
-        return bad("writes need the X-Vizier-Write secret", 403)
+        return bad("writes need a Vizier write token (or the shared write secret)", 403)
     if (b := await _prep_blocked()):
         return b
     try:
@@ -1461,10 +1465,12 @@ def speaker_view() -> dict:
 
 
 # ---------- WRITE API: POST /speaker-script, GET /state (the agent edits what the tabs show) ----------
-# Local only (the server binds loopback). A write needs the shared secret in `X-Vizier-Write`, read from the file
-# VIZIER_WRITE_SECRET_FILE (mode 0640, group fleet-vizier-write). The file is read on every request, never cached, never
-# logged, never in git. Unset or unreadable = writes are off (403), reads stay open. Each write is atomic (temp + rename in
-# the live file's directory), appended to VIZIER_WRITE_LOG with who/when/sha, and the previous text is kept (last 20).
+# A write needs a credential (server/auth.py): one of Vizier's own per-user tokens ($VIZIER_DATA/tokens.json, made with
+# `python3 server/auth.py add <user>`; a standalone server makes $VIZIER_DATA/owner.token on its first start) in
+# `Authorization: Bearer` or `X-Vizier-Write`, a connector pack's answer (VIZIER_AUTH=module:...), or the legacy shared
+# secret file VIZIER_WRITE_SECRET_FILE. No credential configured = writes are off (403), reads stay open. Each write is
+# atomic (temp + rename in the live file's directory), appended to VIZIER_WRITE_LOG with who/when/sha, and the previous
+# text is kept (last 20). Who is the token's user; X-Vizier-Who names the caller only for the shared secret.
 WRITE_SECRET_FILE = os.environ.get("VIZIER_WRITE_SECRET_FILE", "")
 WRITE_KEEP = int(os.environ.get("VIZIER_WRITE_KEEP", "20"))
 WRITE_MAX = 512 * 1024
@@ -1477,15 +1483,20 @@ def write_log_path() -> Path:
 
 
 def write_secret() -> str:
-    try:
-        return Path(WRITE_SECRET_FILE).expanduser().read_text().strip() if WRITE_SECRET_FILE else ""
-    except OSError:
-        return ""
+    """The legacy shared secret (VIZIER_WRITE_SECRET_FILE), '' when unset or unreadable."""
+    return auth.legacy_secret(WRITE_SECRET_FILE)
 
 
 def write_allowed(req) -> bool:
-    sec = write_secret()
-    return bool(sec) and hmac.compare_digest(req.headers.get("X-Vizier-Write", "").strip(), sec)
+    return auth.can(req.headers, "write", WRITE_SECRET_FILE)
+
+
+def writer_name(req, default: str = "unknown") -> str:
+    """Who wrote: the token's user; for the shared secret (no user of its own) the X-Vizier-Who header."""
+    me = auth.identify(req.headers, WRITE_SECRET_FILE)
+    if me and me["via"] != "secret":
+        return me["user"]
+    return re.sub(r"[^\w.@-]", "", req.headers.get("X-Vizier-Who", "") or default)[:32] or default
 
 
 def script_target(kind: str) -> Path | None:
@@ -1529,7 +1540,7 @@ async def write_script(req):
     """POST /speaker-script: JSON {"text": ...} or the raw text. -> {ok, bytes, sha, at}."""
     kind = req.path.strip("/")
     if not write_allowed(req):
-        return bad("writes need the X-Vizier-Write secret (group fleet-vizier-write)", 403)
+        return bad("writes need a Vizier write token (or the shared write secret)", 403)
     target = script_target(kind)
     if not target:
         return bad(f"{kind} is not configured on this server", 409)
@@ -1553,7 +1564,7 @@ async def write_script(req):
         return bad("empty text refused (it would blank the tab); send the full script")
     if not text.endswith("\n"):
         text += "\n"
-    who = re.sub(r"[^\w.@-]", "", req.headers.get("X-Vizier-Who", "") or "unknown")[:32] or "unknown"
+    who = writer_name(req)
     keep_previous(kind, target)
     atomic_write(target, text)
     rec = {"ok": True, "bytes": len(text.encode()), "sha": sha_of(text), "at": time.time()}
@@ -1570,7 +1581,7 @@ async def write_undo(req):
     """POST /speaker-script/undo: restore the previous version (itself kept, so undo toggles)."""
     kind = req.path.strip("/").removesuffix("/undo")
     if not write_allowed(req):
-        return bad("writes need the X-Vizier-Write secret (group fleet-vizier-write)", 403)
+        return bad("writes need a Vizier write token (or the shared write secret)", 403)
     target = script_target(kind)
     hist = sorted(history_dir(kind).glob("*.md")) if target else []
     if not hist:
@@ -1600,7 +1611,7 @@ async def state(req):
         "take": {"name": v["name"] or VSL_NAME or current_script(req.app).stem, "recording": v["actual"], "pending": v["pending"],
                  "prompter_recording": REC.get("take")},
         **{k: CURSOR[k] for k in ("seq", "updated_at") + CURSOR_KEYS},
-        "handoff": handoff_view(), "app_build": APP_BUILD if APP_BUILD.get("sha") else None, "clip_banner": player.banner_view(), **loop_view(), "front_tab": FRONT["tab"], "front_tab_at": FRONT["at"], "write_enabled": bool(write_secret())})
+        "handoff": handoff_view(), "app_build": APP_BUILD if APP_BUILD.get("sha") else None, "clip_banner": player.banner_view(), **loop_view(), "front_tab": FRONT["tab"], "front_tab_at": FRONT["at"], "write_enabled": auth.enabled(WRITE_SECRET_FILE)})
 
 
 async def state_front(req):
@@ -1751,6 +1762,14 @@ async def queue_get(req):
     return r
 
 
+async def queue_item_context(req):
+    """GET /queue/item-context?id=<queue id>: Domain > System > Components (tool, kit), script version, words and length of one queue item (item_context.py)."""
+    it = next((x for x in queue_load()["items"] if x["id"] == req.query.get("id", "")), None)
+    if not it:
+        return bad("no such script in the queue", 404)
+    return web.json_response(item_context.build(it, spoken_sections))
+
+
 def meta_problem(title: str, meta: dict) -> str | None:
     """Queue item schema v1 (Tyler 12-04 card): an Upwork VSL item names its type, a short nav-row label, and (when the label would repeat the job title) a
     separate meta.bar for the green header, so one header never shows the same text twice. Enforced for an item that opts in with meta.schema == 1
@@ -1775,7 +1794,7 @@ STRICT_SOURCES = lambda: {x.strip() for x in os.environ.get("VIZIER_STRICT_SOURC
 
 async def queue_put(req):
     if not write_allowed(req):
-        return bad("writes need the X-Vizier-Write secret (group fleet-vizier-write)", 403)
+        return bad("writes need a Vizier write token (or the shared write secret)", 403)
     b = await body(req)
     new = b.get("items")
     source = str(b.get("source") or "default")[:32]
@@ -1911,7 +1930,7 @@ async def queue_pin(req):
     """Single-script mode (Tyler 12-04 card): POST /queue/pin {"id": "<queue id>"} pins the queue to that one script: it goes on screen, every other
     item is dropped, and a producer that loads any other id is refused (409) until POST /queue/pin {"id": null} releases it."""
     if not (write_allowed(req) or (TOKEN and authorized(req))):   # the app's Pin button holds the display token, not the write secret
-        return bad("writes need the X-Vizier-Write secret (group fleet-vizier-write) or the display token", 403)
+        return bad("writes need a Vizier write token (or the shared write secret) or the display token", 403)
     b = await body(req)
     q = queue_load()
     if b.get("id") is None:
@@ -1930,7 +1949,7 @@ async def queue_pin(req):
 async def queue_clear(req):
     """POST /queue/clear: drop every script except the one on screen (or pinned). The producers load theirs again on their next run, unless the queue is pinned."""
     if not write_allowed(req):
-        return bad("writes need the X-Vizier-Write secret (group fleet-vizier-write)", 403)
+        return bad("writes need a Vizier write token (or the shared write secret)", 403)
     q = queue_load()
     keep = q.get("pin") or q["current"]
     q["items"] = [x for x in q["items"] if x["id"] == keep]
@@ -2207,11 +2226,15 @@ async def qc(_req):
 
 async def approve(req):
     """POST /approve {"sha"?}: the approver marks the CURRENT script version approved. -> the approval record."""
-    if not approve_allowed(req):
-        return bad("approve needs the X-Vizier-Approve secret (held by the approver only)", 403)
-    who = re.sub(r"[^\w.@-]", "", req.headers.get("X-Vizier-Who", "") or "")[:32]
-    if who not in APPROVERS:
-        return bad(f"approver {who or '(none)'!r} is not allowed; X-Vizier-Who must be one of {sorted(APPROVERS)}", 403)
+    me = auth.identify(req.headers, WRITE_SECRET_FILE)
+    if me and me["via"] != "secret" and ("approve" in me["roles"] or "owner" in me["roles"]):
+        who = me["user"]   # a user's own token with the approve (or owner) role names the approver; no list to match
+    elif not approve_allowed(req):
+        return bad("approve needs a Vizier token with the approve role, or the X-Vizier-Approve secret (held by the approver only)", 403)
+    else:
+        who = re.sub(r"[^\w.@-]", "", req.headers.get("X-Vizier-Who", "") or "")[:32]
+        if who not in APPROVERS:
+            return bad(f"approver {who or '(none)'!r} is not allowed; X-Vizier-Who must be one of {sorted(APPROVERS)}", 403)
     sp = file_view(script_target("speaker-script"))
     if not sp["sha"]:
         return bad("no speaker script is set", 409)
@@ -2476,6 +2499,10 @@ def main():
     ap.add_argument("--host", default=os.environ.get("VIZIER_HOST", "127.0.0.1"))
     ap.add_argument("--port", type=int, default=int(os.environ.get("VIZIER_PORT", "8786")))
     a = ap.parse_args()
+    made = auth.ensure_owner_token(WRITE_SECRET_FILE)   # first start, nothing configured: the user running it gets an owner token
+    if made:
+        print(f"vizier: no write credential was configured; made an owner token in {made} (0600). "
+              f"More users: python3 server/auth.py add <user>", flush=True)
     # A stop must take about a second, not 30 (the deployment's issue 15077): on 2026-11-17 a restart of the display
     # server took 29 s and 32 s because aiohttp's graceful shutdown waited on every open /feed WebSocket, whose handler
     # never ends on its own, and the laptop's tabs showed "failed to fetch" for the whole gap. close_feeds (on_shutdown)
@@ -2750,7 +2777,7 @@ def capture_refused(what: str, title) -> "web.Response":
 
 async def calls_transcript(req):
     if not write_allowed(req):
-        return bad("writes need the X-Vizier-Write secret", 403)
+        return bad("writes need a Vizier write token (or the shared write secret)", 403)
     why = await practice_live.capture_block("capture")
     if why:
         return web.json_response({"ok": False, "error": why, "refused": True}, status=409)
@@ -2783,7 +2810,7 @@ async def calls_transcript(req):
 
 async def calls_card(req):
     if not write_allowed(req):
-        return bad("writes need the X-Vizier-Write secret", 403)
+        return bad("writes need a Vizier write token (or the shared write secret)", 403)
     b = await body(req)
     if not call_open():
         return refuse_no_call(req, "card")
@@ -2798,7 +2825,7 @@ def _practice_set_mode(m: str) -> None:
 
 async def calls_start(req):
     if not write_allowed(req):
-        return bad("writes need the X-Vizier-Write secret", 403)
+        return bad("writes need a Vizier write token (or the shared write secret)", 403)
     why = await practice_live.capture_block("capture")   # never capture during a calendar "AI interview" event
     if why:
         return web.json_response({"ok": False, "error": why, "refused": True}, status=409)
@@ -3027,7 +3054,7 @@ async def calls_listen(req):
 
 async def calls_reset(req):
     if not write_allowed(req):
-        return bad("writes need the X-Vizier-Write secret", 403)
+        return bad("writes need a Vizier write token (or the shared write secret)", 403)
     await _media_release()
     keep = CALLS.get("briefs") or {}   # the calendar's briefs outlive a reset, like brief.json did
     CALLS.update(_calls_blank())
@@ -3041,7 +3068,7 @@ async def calls_heartbeat(req):
     """POST /calls/heartbeat {"source": "THEM:loop", "stt_lag": 0.8?} (write secret, like /calls/transcript): the capture chain is
     up and audio is arriving. Sent every ~2 s by the transcript producer."""
     if not write_allowed(req):
-        return bad("writes need the X-Vizier-Write secret", 403)
+        return bad("writes need a Vizier write token (or the shared write secret)", 403)
     b = await body(req)
     if policy_off(CALLS.get("title")):
         return capture_refused("heartbeat", CALLS.get("title"))
@@ -3409,6 +3436,58 @@ async def session_plan_post(req):
     return web.json_response({"ok": True, "items": len(norm)})
 
 
+async def rundown_build() -> dict:
+    """The Session tab's run-of-show (UTO-13842): fleet feed + prompter queue + today's calendar + Eagle's plan, ranked by money, with now / next."""
+    now = dt.datetime.now(dt.timezone.utc)
+    raw, errors = [], {}
+    sources = (("fleet", lambda: session_rundown.src_fleet(DATA)), ("prompter", lambda: session_rundown.src_prompter(queue_load())),
+               ("plan", lambda: session_rundown.src_plan(_json_file(SESSION_PLAN))))
+    for name, fn in sources:
+        try:
+            raw.append((name, await asyncio.to_thread(fn)))
+        except Exception as e:   # one failed source never blanks the list
+            errors[name] = str(e)[:160]
+    try:
+        up = await calendar_view.upcoming({"days": "1"}, wrap=practice_live._full_speed)
+        raw.append(("calendar", session_rundown.src_calendar(up.get("events", []), now)))
+    except Exception as e:
+        errors["calendar"] = str(e)[:160]
+    since = dt.datetime.now(session_rundown.CAIRO).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    videos = len({str(r.get("script_id")) for r in take_log_rows() if float(r.get("t_start") or 0) / 1000 >= since and not r.get("redo")})
+    return session_rundown.build(raw, session_rundown.state_load(DATA / "session-rundown.json"), now, videos, errors)
+
+
+async def session_rundown_get(req):
+    """GET /api/vizier/session/rundown: today's blocks in order, each with why / minutes / ready material / state, plus now, next and the end-of-session summary."""
+    return web.json_response({"ok": True, **await rundown_build()})
+
+
+async def session_block_post(req):
+    """POST /session/block {"id", "state": "done"|"skip"|"open", "outcome"?}: Done / Skip on one block with the outcome recorded (Tyler's tap, or Eagle for him).
+    Auth: the X-Vizier-Write secret, or the display token like /session/note."""
+    if write_allowed(req):
+        try:
+            b = await req.json()
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return bad("body is not JSON")
+        if not isinstance(b, dict):
+            return bad("body must be a JSON object")
+    else:
+        b = await body(req)
+    bid = str(b.get("id") or "").strip()
+    if not bid:
+        return bad('"id" is required')
+    path = DATA / "session-rundown.json"
+    try:
+        st = session_rundown.state_set(session_rundown.state_load(path), dt.datetime.now(dt.timezone.utc), bid, str(b.get("state") or ""), str(b.get("outcome") or ""))
+        atomic_write(path, json.dumps(st))
+    except ValueError as e:
+        return bad(str(e))
+    except OSError as e:
+        return bad(f"cannot write the rundown: {e.strerror}", 500)
+    return web.json_response({"ok": True, **await rundown_build()})
+
+
 async def session_get(req):
     """GET /api/vizier/session: the Session tab. "data" = session_data.build(): ONE header line + the newest-first log, computed from the
     ledger, take hub, fleet-whatchanged and cards (never a hand-written title). plan/notes stay for old clients; the tab no longer shows them."""
@@ -3651,6 +3730,9 @@ def make_app() -> web.Application:
     r.add_post("/session/note", session_note_post)
     r.add_post("/session/plan", session_plan_post)
     r.add_post("/session/status", session_status_post)
+    r.add_get("/api/vizier/session/rundown", session_rundown_get)
+    r.add_get("/session/rundown", session_rundown_get)
+    r.add_post("/session/block", session_block_post)
     r.add_get("/api/vizier/prep", prep_list)
     r.add_get("/api/vizier/prep/next", practice_live.prep_next)
     r.add_get("/api/vizier/prep/{venue}", prep_pack)
@@ -3670,6 +3752,7 @@ def make_app() -> web.Application:
     r.add_post("/speaker-script", write_script)
     r.add_get("/queue", queue_get)
     r.add_get("/api/vizier/queue", queue_get)
+    r.add_get("/queue/item-context", queue_item_context)
     r.add_post("/api/vizier/sync", api_sync)
     r.add_get("/api/vizier/take-log", api_take_log)
     r.add_post("/queue", queue_put)

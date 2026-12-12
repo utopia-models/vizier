@@ -4,6 +4,7 @@ import { Text } from "../components/ui/text";
 import { call } from "../api";
 import { cn } from "../lib/utils";
 import { useArrowScroll } from "../arrowScroll";
+import PastCalls from "./PastCalls";
 
 type Ev = { summary: string; start: string; end: string; all_day: boolean; time: string; now: boolean; location?: string; url?: string };
 type Day = { date: string; label: string; today: boolean; events: Ev[] };
@@ -70,6 +71,7 @@ export default function Calendar() {
         </View>
       ))}
       {c && <Text className="text-[11px] text-muted-foreground">Times in {c.tz} · read only</Text>}
+      <PastCalls />
     </ScrollView>
   );
 }

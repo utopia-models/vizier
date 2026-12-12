@@ -26,3 +26,9 @@ test("the page calls tsPin where it used selIntoView for the speaker script, and
   assert.equal((src.match(/tsPin(Soon)?\(\)/g) || []).length >= 3, true);
   assert.ok(/#p-tscript::after/.test(src));
 });
+
+test("every cue change pins: click and goto call tsPinSoon, the viewport excludes the bar", () => {
+  assert.ok(/tsSetCur\(\+x\.dataset\.i\); tsPinSoon\(\)/.test(src));
+  assert.ok(!/if \(tsCur === 0\) requestAnimationFrame/.test(src));
+  assert.ok(/#p-tscript \{ margin-bottom:32px/.test(src));
+});

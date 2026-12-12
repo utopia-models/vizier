@@ -23,5 +23,7 @@ def test_record_analyse_practise(vz, monkeypatch):
         return lst, rec, an, pr
     lst, rec, an, pr = run(v, f)
     assert lst["recordings"][0]["lines"] == 4 and rec["title"] == "Client call" and rec["ended_at"]
+    # the Calendar tab's past-calls list searches the summary and shows the follow-up chip (UTO-13841)
+    assert lst["recordings"][0]["summary"] == "x" and lst["recordings"][0]["followup"] == "none"
     assert an["questions_asked_by_them"] and len(an["unanswered"]) == 2 and an["filler_count"] >= 3
     assert len(pr["questions"]) == 3 and pr["mode"] == "practice"

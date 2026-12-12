@@ -40,7 +40,7 @@ and speech-to-text and model providers you configure with **your own keys** or l
 ```bash
 cd server
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-.venv/bin/python vizier.py                       # http://127.0.0.1:8786
+.venv/bin/python eagle_live.py                       # http://127.0.0.1:8786
 ```
 
 Open <http://127.0.0.1:8786/> in a browser (or the desktop app), then post to it:
@@ -76,9 +76,24 @@ claude mcp add vizier -e VIZIER_URL=http://127.0.0.1:8786 -- python3 /path/to/vi
 | `end_call {summary?, asks?, followup_status?, followup_draft?, build?}` · `set_postcall {…}` | close the call and fill (or later update) the After-call panel: summary, what they asked, follow-up status and draft, build line |
 | `set_mode {mode}` | `copilot` (cards of what to say) · `listen` (listen-only: transcript only, no card or bullet is ever kept or shown) · `practice` (mock interviewer) · `brief` (the brief fills the window); a badge shows it |
 | `set_brief {markdown}` | the pre-call brief, a scrollable panel; kept through the call |
+| `session_rundown` | today's run of show: the blocks in order, with now and next |
+| `queue_list {limit?, state?}` · `queue_go {id? \| step?}` | read the prompter queue (state, on screen, the take per script) · put a script on the prompter |
+| `queue_mark {id, state, reason?}` | the take verdict: `recorded` keeps it, `redo` marks it for another take with the reason (it keeps its place) |
+| `prompter_position` · `prompter_goto {part, line}` | where the reader is · move the prompter to follow them |
+| `take_start` · `take_stop` | start and stop the connected recorder (OBS); records for real |
+| `calls_state` | the Calls tab now: open call, mode, brief, post-call panel, last lines |
 
 With `VIZIER_MCP_PUSH=1` it also pushes each new transcript line into a Claude Code session as a channel event, so
 the agent hears the call as it happens instead of polling `read_transcript`.
+
+### Personas: a prompt and skills for the session
+
+`persona/eagle/` is a pack for an agent that drives a live session next to you: `PERSONA.md` and `skills/*.md` (session-driver,
+take-keep-redo, call-listen-notes). Start the MCP server with `VIZIER_PERSONA=eagle` and the persona is the server's
+`instructions` and each skill an MCP prompt (`prompts/list`; Claude Code shows them as `/mcp__vizier__session-driver`).
+`VIZIER_PERSONA_DIR` loads a pack of your own; `VIZIER_PERSONA_OVERLAY` adds a second, private directory on top (its
+`PERSONA.md` is appended, a skill of the same name replaces the pack's), so a deployment keeps its accounts, devices and house
+rules out of this repo. See [`persona/README.md`](persona/README.md).
 
 ## Let an agent drive the teleprompter
 
@@ -92,6 +107,22 @@ The window reports where the reader is, and an agent that hears them keeps the s
 | `POST /prompter/goto {"part", "line"}` | jumps the prompter there (1-based) |
 | `POST /prompter/note {"text"}` | the one-line note under the script |
 
+## Who may write
+
+Reads are open; every write needs a token. Vizier keeps its own per-user tokens in `$VIZIER_DATA/tokens.json` (only
+their sha256). On its first start with nothing configured the server makes an owner token for you in
+`$VIZIER_DATA/owner.token` (0600); `scripts/vizier-say` and `scripts/vizier-load` pick it up. More users:
+
+```bash
+python3 server/auth.py add sam --role write     # prints the token once; roles: write, approve, owner
+python3 server/auth.py list
+python3 server/auth.py revoke sam
+```
+
+Send a token as `Authorization: Bearer <token>` (or `X-Vizier-Write: <token>`). A team with its own identity system
+sets `VIZIER_AUTH=module:/path/to/pack.py` with `authenticate(headers) -> {"user", "roles"}`
+(`examples/auth-pack/`). The older shared secret file (`VIZIER_WRITE_SECRET_FILE`) still works.
+
 ## Load many scripts ahead and click through them
 
 A producer loads every ready script before the reader sits down; the **Next ▶** button (or Right / Left on the
@@ -100,7 +131,7 @@ producer: measured with 200 scripts loaded, 40 presses in the real page, input t
 (`scripts/queue-e2e.py`).
 
 ```bash
-curl -s 127.0.0.1:8786/queue -H "X-Vizier-Write: $SECRET" -H 'Content-Type: application/json' \
+curl -s 127.0.0.1:8786/queue -H "Authorization: Bearer $(cat ~/.vizier/owner.token)" -H 'Content-Type: application/json' \
   -d '{"source":"jobs","replace":true,"items":[{"id":"job-1","title":"Acme","text":"## [Me] Intro\nHi Sam,"}]}'
 curl -s 127.0.0.1:8786/queue/go -H 'Content-Type: application/json' -d '{"step":1}'
 curl -s 127.0.0.1:8786/queue            # "showing": the script on screen now (what a recorder ties a take to)
@@ -235,6 +266,28 @@ settings go in `<root>/tenants/<id>/vizier.env`. Put TLS and your login (Cloudfl
 
 Releases are Authenticode-signed (see [`signing/`](signing/)); verify before you run one.
 
+## Buy and sign up: the backend API (for the product page buttons)
+
+`api/` is one Cloudflare Worker (`eagle-live-api`) routed on `eagle-live.utopiamodels.ai/api/*` and `/checkout`. The page is served by another
+worker; these endpoints are what its buttons call. Tests: `node api/worker.test.mjs`. Deploy: `cd api && npx wrangler@4 deploy`.
+
+| call | does |
+|---|---|
+| `POST /api/waitlist` `{"email": "...", "plan"?: "pro", "source"?: "pricing", "company"?: ""}` | adds a row to the waitlist table: **email** (validated, lowercased), **product** (`eagle-live`), **plan**, **source**, **created_at**. Answers `{ok, already, count}`; 400 on a bad email, 429 after 10 signups per network per hour. `company` is a honeypot (leave it empty). CORS: `eagle-live.utopiamodels.ai`, `eaglelive.sh` |
+| `GET /api/waitlist/count` | `{count}` of Eagle Live rows |
+| `POST /api/checkout` `{"seats": 2}` | creates a Stripe Checkout session for the $49 per user per month price and answers `{ok, url}` (open `url`); `GET /checkout?seats=2` does the same as a 303 redirect, for a plain link |
+| `POST /api/stripe/webhook` | Stripe calls it; the signature is verified and `checkout.session.completed` and `customer.subscription.*` are recorded in a `subscriptions` table: id, status, **quantity**, customer, email, price, metadata `stream=utopia` `product=eagle-live`, mode |
+| `GET /api/subscriptions[?id=sub_x]` | operator readback, `Authorization: Bearer <WAITLIST_ADMIN_TOKEN>` |
+
+The waitlist table is the one the Eagle Eye hosted-cloud waitlist already uses (the `Waitlist` Durable Object of the `eagleeye-site` worker in
+[eagle-eye](https://github.com/utopia-models/eagle-eye), `site-worker/`); this worker binds it by `script_name`, so both products share one table with a
+`product` column. Operator readback of a row: `GET https://eagleeye.sh/api/waitlist/row?email=x&product=eagle-live` with the same bearer token.
+
+**Stripe is in test mode** (product `Eagle Live`, price `price_1UlqUFACYi37BPzC4lXl3IVj` = $49.00 per user per month; metadata `stream=utopia`,
+`product=eagle-live`). It goes live after the first real waitlist row: put the live key in the `STRIPE_SECRET_KEY` secret and the live webhook secret in
+`STRIPE_WEBHOOK_SECRET`, create the same product and price in live mode, change `EAGLE_LIVE_PRICE_ID` in `api/wrangler.jsonc`, redeploy. Secrets
+live in Infisical, never in this tree.
+
 ## Fork it and pull upstream
 
 ```bash
@@ -249,8 +302,15 @@ binaries unless you add your own signing certificate (see [`signing/`](signing/)
 
 ## Desktop app
 
-Download `vizier.exe` from [Releases](https://github.com/utopia-models/vizier/releases). Releases are Authenticode-signed;
-see [`signing/`](signing/) for the certificate and how to verify it. To build it yourself:
+[Download for Windows](https://github.com/utopia-models/eagle-live/releases/latest/download/eagle-live.exe) (one self-contained exe), or run
+[`eagle-live-setup.exe`](https://github.com/utopia-models/eagle-live/releases/latest/download/eagle-live-setup.exe) to install it. Both are on the
+latest [Release](https://github.com/utopia-models/eagle-live/releases), built by [`.github/workflows/release.yml`](.github/workflows/release.yml)
+and checked against `SHA256SUMS.txt`. Releases are Authenticode-signed with the self-signed certificate in [`signing/`](signing/), so SmartScreen may
+warn until you trust it; see there for how to verify. The app updates itself from the signed feed (`latest.json` on the `updater` release).
+**Pricing:** the server and browser view are free (Apache-2.0); the desktop app is **$49 per user per month**.
+**Book a call:** <https://utopiamodels.ai/call?c=eagle-live>.
+
+To build it yourself:
 
 ```bash
 scripts/setup-xwin.sh      # Debian/Ubuntu: clang/lld/llvm, the MSVC Rust target, cargo-xwin

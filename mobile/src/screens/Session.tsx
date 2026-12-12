@@ -5,6 +5,7 @@ import { call } from "../api";
 import { cn } from "../lib/utils";
 import { useArrowScroll } from "../arrowScroll";
 import { clampRow } from "../arrowScrollKeys";
+import Rundown from "./Rundown";
 
 type Ev = { t: number; hm: string; day?: string; kind: string; text: string; full?: string; ref?: string; link?: string };
 type Line = { text: string; ref?: string; link?: string };
@@ -97,6 +98,7 @@ export default function Session() {
   return (
     <ScrollView {...sc} {...({ dataSet: { hit: "1" } } as any)} style={{ minHeight: 0 }} className="flex-1"
       contentContainerStyle={{ padding: 16, paddingBottom: 28, gap: 8 }}>
+      <Rundown />
       {d.status && <StatusStrip s={d.status} />}
       {v && <SessionCard v={v} done={(v.items ?? []).filter(i => i.done).length} total={(v.items ?? []).length} />}
       <Text className="text-[15px] font-semibold">{d.header}</Text>

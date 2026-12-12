@@ -87,7 +87,8 @@
   .msg.ysay { font-size:22px; font-weight:900; color:var(--foreground); letter-spacing:.03em; }
   .msg.aisay { font-size:18px; font-weight:700; color:var(--faint); letter-spacing:.03em; }
   .msg.handsay { font-size:22px; font-weight:900; color:var(--primary); border-top:2px solid var(--primary); padding-top:8px; }
-  #p-tscript::after { content:""; display:block; height:100%; }   /* room under the last rows so every row can reach the top */
+  #p-tscript::after { content:""; display:block; height:100%; }
+  #p-tscript { margin-bottom:32px; padding-bottom:0; scroll-padding:0; scroll-behavior:auto; }   /* the viewport ends where the fixed bottom bar starts: the line pinned at its top is never under the bar */   /* room under the last rows so every row can reach the top */
   .panel { flex:1; min-height:0; overflow-y:auto; padding:14px 28px 46px; scroll-padding:10px 0 50px; }   /* scrollIntoView clears the fixed key legend */
   .panel .row { display:flex; align-items:baseline; gap:18px; padding:10px 14px; border-radius:8px; border:1px solid transparent; font:500 24px/1.3 var(--font-sans); }
   .panel .row .lm { flex:0 0 74px; color:var(--hi); font-weight:700; }
@@ -706,7 +707,7 @@ let gotoAt = 0;
 function applyGoto(g) {   // POST /prompter/goto: the take flow's reset to part 1 line 1 when it loads a script (never driven by speech)
   if (mode === "tscript") {   // the Speaker Script: the reset lands on the line at once
     const n = tsLines(panel.tscript.data), want = Math.max(0, (g.line || 1) - 1); tsSetCur(n ? Math.min(n - 1, want) : want);
-    if (tsCur === 0) requestAnimationFrame(() => { $("p-tscript").scrollTop = 0; }); else tsPinSoon();
+    tsPinSoon();
     reportTs(); return;
   }
   if (g.part >= 1 && g.part - 1 !== t) goTake(g.part - 1);
@@ -1060,7 +1061,7 @@ function tsSetCur(n) { const from = tsCur; tsCur = n; if (!tsRows.length) return
   for (let i = Math.max(0, Math.min(from, n) - 1); i <= Math.min(tsRows.length - 1, Math.max(from, n) + 1); i++) tsRowClass(i); }
 let pinWant = false;
 function tsPinSoon() { if (pinWant) return; pinWant = true; requestAnimationFrame(() => { pinWant = false; tsPin(); }); }
-$("p-tscript").addEventListener("click", ev => { const x = ev.target.closest && ev.target.closest(".row[data-i]"); if (!x) return; tsSetCur(+x.dataset.i); reportTs(); });   // a click moves the line too
+$("p-tscript").addEventListener("click", ev => { const x = ev.target.closest && ev.target.closest(".row[data-i]"); if (!x) return; tsSetCur(+x.dataset.i); tsPinSoon(); reportTs(); });   // a click moves the line too
 // A read that started before the script on screen changed is dropped (scriptGen), so a slow 2 s poll never puts the old one back.
 let scriptGen = 0;
 async function loadTscript() {
@@ -1391,7 +1392,9 @@ function panelOpen(n) { ({ settings: () => { drawSettings(); loadSettings(); }, 
 // bottom and the next one was out of view). pinDelta is the whole rule: how far to scroll so the row's top lands PIN_MARGIN under the panel's top.
 const PIN_MARGIN = 12;
 function pinDelta(rowTop, panelTop, margin) { return rowTop - panelTop - margin; }
-function tsPin() { if (tsRest) tsRest(); const el = $("p-tscript"), r = tsRows[tsCur] || el.querySelector(".row.sel"); if (!r) return; el.scrollTop += pinDelta(r.getBoundingClientRect().top, el.getBoundingClientRect().top, PIN_MARGIN); }
+function tsPin() { if (tsRest) tsRest(); const el = $("p-tscript"), r = tsRows[tsCur] || el.querySelector(".row.sel"); if (!r) return; el.scrollTop += pinDelta(r.getBoundingClientRect().top, el.getBoundingClientRect().top, PIN_MARGIN);
+  if (!pinRetry) { pinRetry = true; requestAnimationFrame(() => { pinRetry = false; const r2 = tsRows[tsCur]; if (r2 && Math.abs(pinDelta(r2.getBoundingClientRect().top, el.getBoundingClientRect().top, PIN_MARGIN)) > 1) el.scrollTop += pinDelta(r2.getBoundingClientRect().top, el.getBoundingClientRect().top, PIN_MARGIN); }); } }   // one re-check: a late layout shift never leaves the line off the top
+let pinRetry = false;
 function selIntoView(id) { const r = $(id).querySelector(".row.sel"); if (r) r.scrollIntoView({ block: "nearest" }); }
 // The hand-off (the user 2026-11-22): his Down key onto the first line of an [AI voice] section starts the voice agent and
 // swaps his face card for the gold orb. Only Down, only when crossing from a line that is not [AI voice]; once per take

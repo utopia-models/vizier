@@ -6,21 +6,42 @@
   cat s.md | vizier-say           same, from a pipe
   vizier-say --undo     restore the previous version (last 20 are kept)
 
-Env: VIZIER_URL (default http://127.0.0.1:18787), VIZIER_WRITE_SECRET_FILE (default /etc/vizier/write-secret).
-Needs membership of group fleet-vizier-write to read the secret. Prints the server's JSON; exit 1 on an error."""
+Env: VIZIER_URL (default http://127.0.0.1:18787); the write token from VIZIER_WRITE_TOKEN, VIZIER_TOKEN_FILE,
+the legacy VIZIER_WRITE_SECRET_FILE, or $VIZIER_DATA/owner.token (see server/auth.py).
+Prints the server's JSON; exit 1 on an error."""
 import json, os, sys, urllib.error, urllib.request
 
 URL = os.environ.get("VIZIER_URL", "http://127.0.0.1:18787").rstrip("/")
-SECRET = os.environ.get("VIZIER_WRITE_SECRET_FILE", "/etc/vizier/write-secret")
+def credential() -> str:
+    """The write credential: VIZIER_WRITE_TOKEN, else the file VIZIER_TOKEN_FILE, else the legacy shared secret file
+    VIZIER_WRITE_SECRET_FILE, else the owner token a standalone server made ($VIZIER_DATA/owner.token, ~/.vizier by default).
+    No unix group is involved: the file only has to be readable by you."""
+    t = os.environ.get("VIZIER_WRITE_TOKEN", "").strip()
+    if t:
+        return t
+    for var, what in (("VIZIER_TOKEN_FILE", "token file"), ("VIZIER_WRITE_SECRET_FILE", "write secret")):
+        f = os.environ.get(var)
+        if f:
+            try:
+                return open(os.path.expanduser(f)).read().strip()
+            except OSError as e:
+                raise OSError(f"cannot read the {what} {f} ({e.strerror})")
+    f = os.path.join(os.path.expanduser(os.environ.get("VIZIER_DATA") or "~/.vizier"), "owner.token")
+    try:
+        return open(f).read().strip()
+    except OSError as e:
+        raise OSError(f"no write token: set VIZIER_WRITE_TOKEN or VIZIER_TOKEN_FILE, or run the server once to make {f} "
+                      f"({e.strerror}); make one with `python3 server/auth.py add <user>`")
+
 
 
 def call(path, data=None):
     h = {"X-Vizier-Who": os.environ.get("USER") or str(os.getuid())}
     if data is not None:
         try:
-            h["X-Vizier-Write"] = open(SECRET).read().strip()
+            h["X-Vizier-Write"] = credential()
         except OSError as e:
-            sys.exit(f"vizier-say: cannot read the write secret ({e.strerror}); are you in group fleet-vizier-write?")
+            sys.exit(f"vizier-say: {e}")
         h["Content-Type"] = "text/markdown; charset=utf-8"
     req = urllib.request.Request(URL + path, data=data, headers=h, method="POST" if data is not None else "GET")
     try:

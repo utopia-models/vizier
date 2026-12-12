@@ -1,4 +1,4 @@
-// The build this app is: the same hash on the laptop window and on com.utopia.vizier (UTO-11765 live check). Set at build time by VIZIER_BUILD_SHA.
+// The build this app is: the same hash on the laptop window and on com.utopia.eaglelive (UTO-11765 live check). Set at build time by VIZIER_BUILD_SHA.
 import Constants from "expo-constants";
 import { Platform } from "react-native";
 

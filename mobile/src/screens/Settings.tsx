@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { View } from "react-native";
 import { Text } from "../components/ui/text";
 import { BUILD } from "../build";
+import { updateInfo } from "../updates";
 import { TAILNET, call } from "../api";
 import { pairedToken } from "../pair";
 
@@ -23,7 +24,7 @@ function usePaired() {
 
 export default function Settings() {
   const paired = usePaired();
-  const rows: [string, string][] = [["Build", BUILD.sha], ["Version", BUILD.version], ["Platform", BUILD.platform], ["Built", BUILD.builtAt || "n/a"], ["Eagle Live", TAILNET], ["Listening device", paired]];
+  const rows: [string, string][] = [["Build", BUILD.sha], ["Version", BUILD.version], ["Platform", BUILD.platform], ["Built", BUILD.builtAt || "n/a"], ...((u => u ? [["Update", u.embedded ? "embedded (APK)" : String(u.updateId).slice(0, 8)] as [string, string]] : [])(updateInfo())), ["Eagle Live", TAILNET], ["Listening device", paired]];
   return (
     <View className="gap-3 p-4">
       {rows.map(([k, v]) => (

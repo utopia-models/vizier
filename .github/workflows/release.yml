@@ -1,0 +1,107 @@
+# Windows release (fleet#12795): build Eagle Live on a GitHub-hosted Windows runner, Authenticode-sign it, sign it for the updater,
+# and publish it as a GitHub Release (tag vX.Y.Z, must equal "version" in app/tauri.conf.json) plus the update feed the running
+# app reads (release `updater`: eagle-live.exe + latest.json, the URL in app/tauri.conf.json plugins.updater.endpoints).
+# The site links https://github.com/utopia-models/eagle-live/releases/latest/download/eagle-live.exe (setup: eagle-live-setup.exe).
+#
+# Secrets (repo settings, copied from the vault; never in this tree): VIZIER_CODESIGN_PFX_B64, VIZIER_CODESIGN_PFX_PASSWORD (signing/README.md),
+# TAURI_SIGNING_PRIVATE_KEY, TAURI_SIGNING_PRIVATE_KEY_PASSWORD (the updater's minisign key), EAGLE_LIVE_UPDATER_PUBKEY (its public half, baked into the exe).
+# A fork without them builds an unsigned exe and publishes nothing.
+name: release-windows
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      VIZIER_CODESIGN_PFX_B64: ${{ secrets.VIZIER_CODESIGN_PFX_B64 }}
+      VIZIER_CODESIGN_PFX_PASSWORD: ${{ secrets.VIZIER_CODESIGN_PFX_PASSWORD }}
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      EAGLE_LIVE_UPDATER_PUBKEY: ${{ secrets.EAGLE_LIVE_UPDATER_PUBKEY }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Version
+        run: |
+          $ver = (Get-Content app/tauri.conf.json -Raw | ConvertFrom-Json).version
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$ver") { throw "tag $env:GITHUB_REF_NAME is not v$ver (app/tauri.conf.json)" }
+          "VER=$ver" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "SHA=$($env:GITHUB_SHA.Substring(0,12))" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            app/target
+          key: win-cargo-${{ hashFiles('app/Cargo.lock') }}
+      - name: Build eagle-live.exe
+        working-directory: app
+        env:
+          VIZIER_GIT_SHA: ${{ env.SHA }}
+        run: |
+          cargo build --release --locked
+          if ($LASTEXITCODE) { throw 'cargo build failed' }
+          New-Item -ItemType Directory -Force ../dist | Out-Null
+          Copy-Item target/release/vizier.exe ../dist/eagle-live.exe
+      - name: Build the installer (NSIS)
+        id: nsis
+        continue-on-error: true
+        working-directory: app
+        run: |
+          npx --yes @tauri-apps/cli@2 build --bundles nsis --ci
+          if ($LASTEXITCODE) { throw 'tauri build failed' }
+          $setup = Get-ChildItem target/release/bundle/nsis/*-setup.exe | Select-Object -First 1
+          Copy-Item $setup.FullName ../dist/eagle-live-setup.exe
+      - name: Authenticode
+        id: sign
+        run: |
+          if (-not $env:VIZIER_CODESIGN_PFX_B64) { "signed=false" | Out-File -Append $env:GITHUB_OUTPUT; Write-Host "no signing key: unsigned build"; exit 0 }
+          [IO.File]::WriteAllBytes("$env:RUNNER_TEMP/k.pfx", [Convert]::FromBase64String($env:VIZIER_CODESIGN_PFX_B64))
+          $st = (Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin/*/x64/signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1).FullName
+          foreach ($f in Get-ChildItem dist/*.exe) {
+            & $st sign /f "$env:RUNNER_TEMP/k.pfx" /p $env:VIZIER_CODESIGN_PFX_PASSWORD /fd sha256 /tr http://timestamp.digicert.com /td sha256 /d "Eagle Live" /du https://github.com/utopia-models/eagle-live $f.FullName
+            if ($LASTEXITCODE) { throw "signtool failed on $($f.Name)" }
+            # the signer must be our published certificate (signing/README.md fingerprint); self-signed, so Windows reports it untrusted
+            $sig = Get-AuthenticodeSignature $f.FullName
+            $fp = [BitConverter]::ToString([Security.Cryptography.SHA256]::HashData($sig.SignerCertificate.RawData))
+            if ($fp -ne '74-8D-D4-A7-01-D5-83-50-61-A1-0B-AA-00-A4-86-15-44-8C-A0-FF-E1-6D-5C-26-2F-72-2A-13-5E-23-B8-05') { throw "$($f.Name) signed by an unexpected certificate $fp" }
+            Write-Host "signed $($f.Name) $fp"
+          }
+          Remove-Item "$env:RUNNER_TEMP/k.pfx"
+          "signed=true" | Out-File -Append $env:GITHUB_OUTPUT
+      - name: Updater signature and latest.json
+        if: steps.sign.outputs.signed == 'true' && env.TAURI_SIGNING_PRIVATE_KEY != ''
+        run: |
+          npx --yes @tauri-apps/cli@2 signer sign dist/eagle-live.exe
+          if ($LASTEXITCODE) { throw 'updater signing failed' }
+          $sig = (Get-Content dist/eagle-live.exe.sig -Raw).Trim()
+          $feed = "https://github.com/${{ github.repository }}/releases/download/updater"
+          @{ version = $env:VER; notes = "Eagle Live $env:VER ($env:SHA)"; pub_date = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+             platforms = @{ 'windows-x86_64' = @{ signature = $sig; url = "$feed/eagle-live.exe" } } } | ConvertTo-Json -Depth 5 | Out-File -Encoding utf8 dist/latest.json
+      - name: Checksums
+        run: |
+          Get-ChildItem dist/*.exe | ForEach-Object { "$((Get-FileHash $_ -Algorithm SHA256).Hash.ToLower())  $($_.Name)" } | Out-File -Encoding ascii dist/SHA256SUMS.txt
+          Get-Content dist/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eagle-live-windows
+          path: dist/*
+      - name: Publish the release (tags only)
+        if: github.ref_type == 'tag' && steps.sign.outputs.signed == 'true'
+        run: |
+          $notes = "Eagle Live $env:VER for Windows (x64). Run ``eagle-live-setup.exe`` to install, or ``eagle-live.exe`` alone (one self-contained exe). Needs Windows 10/11 (WebView2 ships with it).`n`nAuthenticode SHA-256, timestamped; the certificate is self-signed (signing/vizier-codesign.crt), so SmartScreen may warn until it is trusted. Checksums in SHA256SUMS.txt.`n`nPlans and price: `$49 per user per month; the server stays free to self-host under Apache-2.0."
+          $files = @(Get-ChildItem dist/eagle-live.exe, dist/eagle-live-setup.exe, dist/SHA256SUMS.txt -ErrorAction SilentlyContinue | ForEach-Object FullName)
+          gh release view $env:GITHUB_REF_NAME 2>$null
+          if ($LASTEXITCODE) { gh release create $env:GITHUB_REF_NAME --title "Eagle Live $env:VER for Windows" --notes $notes --latest @files } else { gh release upload $env:GITHUB_REF_NAME --clobber @files }
+          if ($LASTEXITCODE) { throw "release publish failed" }
+          # the update feed: exe first, latest.json last, so a reader never sees a version whose exe is not there yet
+          gh release view updater 2>$null
+          if ($LASTEXITCODE) { gh release create updater --title "Eagle Live update feed" --notes "The signed feed the Eagle Live app updates itself from (.github/workflows/release.yml). Not an install download." --prerelease --latest=false }
+          gh release upload updater --clobber dist/eagle-live.exe
+          if (Test-Path dist/latest.json) { gh release upload updater --clobber dist/latest.json }

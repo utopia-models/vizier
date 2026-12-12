@@ -1,0 +1,18 @@
+{
+  "_doc": "Which catalog System a queue item belongs to (GET /queue/item-context). Order: meta.system, then source, then meta.touch. Values are catalog System names (/srv/utopia-fleet/catalog). Change the System here; nothing else holds this table.",
+  "words_per_second": 2.5,
+  "by_source": {
+    "universe-technical-1212": "universe-videos",
+    "eagle-videos-1212": "universe-videos",
+    "founder-fullvsl": "founder-outreach"
+  },
+  "by_touch": {
+    "universe": "universe-videos",
+    "founder_full_vsl": "founder-outreach",
+    "founder_intro": "founder-outreach",
+    "upwork_vsl": "upwork",
+    "upwork_oneshot": "upwork",
+    "upwork": "upwork",
+    "account": "account-crm"
+  }
+}

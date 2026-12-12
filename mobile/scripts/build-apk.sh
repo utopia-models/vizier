@@ -29,5 +29,6 @@ echo "sdk.dir=$ANDROID_HOME" > android/local.properties
   -x lintVitalAnalyzeRelease -x lintVitalReportRelease -x lintVitalRelease -PreactNativeArchitectures="${ABIS:-arm64-v8a}")
 APK="android/app/build/outputs/apk/release/app-release.apk"
 VER="$(npx expo config --json --type public | node -pe 'JSON.parse(require("fs").readFileSync(0,"utf8")).version')"
+PKG="$(npx expo config --json --type public | node -pe 'JSON.parse(require("fs").readFileSync(0,"utf8")).android.package')"
 cp "$APK" "$OUT/vizier-$VER-$VIZIER_VERSION_CODE.apk"
-printf '{"package":"com.utopia.vizier","version":"%s","versionCode":%s,"sha256":"%s","builtAt":"%s"}\n' "$VER" "$VIZIER_VERSION_CODE" "$(sha256sum "$APK" | cut -d' ' -f1)" "$(date -u +%FT%TZ)" | tee "$OUT/vizier-build.json"
+printf '{"package":"%s","version":"%s","versionCode":%s,"sha256":"%s","builtAt":"%s"}\n' "$PKG" "$VER" "$VIZIER_VERSION_CODE" "$(sha256sum "$APK" | cut -d' ' -f1)" "$(date -u +%FT%TZ)" | tee "$OUT/vizier-build.json"

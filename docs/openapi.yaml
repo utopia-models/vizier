@@ -9,6 +9,8 @@ info:
 
     **Auth.** When the server runs with `VIZIER_TOKEN` set, every POST needs `Authorization: Bearer <token>`.
     GETs are open; bind the server to loopback or put it behind your own proxy if the transcript is private.
+    Script, queue and call writes need a user's write token (`python3 server/auth.py add <user>`; a standalone
+    server makes `$VIZIER_DATA/owner.token` on first start) as `Authorization: Bearer <token>` or `X-Vizier-Write`.
 
     **The feed** (`GET /feed`, WebSocket upgrade) sends JSON frames, each with `t` (server time, epoch seconds):
     `status {text}` · `line {seq, ch, text, final_s?, source?}` · `interim {ch, text}` ·
@@ -28,7 +30,7 @@ paths:
         (the cursor is not in it), and `&since=<rev>` sends only the items changed after that rev plus `order` (all ids, in order); `&limit=N` on a full pull sends the first N first (`partial`).
       responses: { "200": { description: "{ok, seq, rev, current, pos, count, ready, showing, screen, items, order?, full?, partial?}" }, "304": { description: unchanged } }
     post:
-      summary: Load scripts ahead of time (needs X-Vizier-Write). Never changes the screen.
+      summary: Load scripts ahead of time (needs a write token). Never changes the screen.
       requestBody:
         required: true
         content:

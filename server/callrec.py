@@ -51,8 +51,11 @@ def listing(d: Path) -> list[dict]:
     for f in sorted(d.glob("*.jsonl"), reverse=True) if d.is_dir() else []:
         c = load(d, f.stem)
         if c:
+            pc = c.get("postcall") if isinstance(c.get("postcall"), dict) else {}
+            fu = pc.get("followup") if isinstance(pc.get("followup"), dict) else {}
             out.append({"id": c["id"], "title": c.get("title", ""), "started_at": c.get("started_at"),
-                        "ended_at": c.get("ended_at"), "lines": len(c["lines"])})
+                        "ended_at": c.get("ended_at"), "lines": len(c["lines"]),
+                        "summary": str(pc.get("summary") or "")[:400], "followup": str(fu.get("status") or "")})
     return out
 
 

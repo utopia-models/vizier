@@ -91,7 +91,7 @@ if [ -n "$DEV" ]; then
   else SER="$DEV"; fi
   case "$SER" in *:*) adb connect "$SER" >/dev/null ;; esac
   adb -s "$SER" install -r "$APK" >&2 && INST=true
-  adb -s "$SER" shell dumpsys package com.utopia.vizier | grep -E "versionName|versionCode" >&2 || true
+  adb -s "$SER" shell dumpsys package "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("package","com.utopia.eaglelive"))' "$W/out/vizier-build.json")" | grep -E "versionName|versionCode" >&2 || true
   echo "foreground (untouched): $(adb -s "$SER" shell dumpsys activity activities | grep -o 'topResumedActivity=.*' | head -1)" >&2
 fi
 printf '{"ref":"%s","sha":"%s","buildId":"%s","versionName":"1.0.0","versionCode":%s,"apk":"%s","device":"%s","installed":%s}\n' \

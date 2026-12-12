@@ -1,4 +1,4 @@
-// One Vizier: tabs (Calls, Calendar, Prep, Prompter, Session) and Settings, one codebase for the phone (com.utopia.vizier) and the web build the laptop's Tauri window loads.
+// One Vizier: tabs (Calls, Calendar, Prep, Prompter, Session) and Settings, one codebase for the phone (com.utopia.eaglelive) and the web build the laptop's Tauri window loads.
 import { useEffect, useState } from "react";
 import { Image, Platform, Pressable, View } from "react-native";
 import { SafeAreaProvider, useSafeAreaInsets } from "react-native-safe-area-context";
@@ -13,6 +13,7 @@ import Prompter from "./screens/Prompter";
 import Settings from "./screens/Settings";
 import Session from "./screens/Session";
 import { usePairing } from "./pair";
+import { useAutoUpdate } from "./updates";
 import theme from "./theme.json";
 import { glass, clearGlass, greyFill } from "./lib/glass";
 import { WIN_BUTTONS, hoverFill } from "./winbuttons";
@@ -45,6 +46,7 @@ function Shell() {
   const [tab, setTab] = useState<Id>("calls");
   const insets = useSafeAreaInsets();
   usePairing();
+  useAutoUpdate();   // OTA from the self-hosted update server (UTO-13905)
   // the desktop app's global Tab hotkey calls window.vizierTab (next panel), as on the classic page
   useEffect(() => { if (Platform.OS !== "web") return; const w = window as any; w.vizierTab = () => setTab(t => TABS[(TABS.findIndex(x => x[0] === t) + 1) % TABS.length][0]); return () => { delete w.vizierTab; }; }, []);
   // Pushed updates: the server sends {type:"ui", web:<bundle>} on /feed when it connects and whenever main moves; a window running another bundle reloads itself.
