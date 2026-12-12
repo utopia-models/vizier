@@ -134,9 +134,17 @@ static BEFORE_SHARE: Mutex<Option<(PhysicalPosition<i32>, PhysicalSize<u32>)>> =
 const STRIP_W: u32 = 420;
 const STRIP_H: u32 = 44;
 
-/// Is a screen-share picker window of another process open (EnumWindows, read only; any thread).
+/// (picker, bar): the agent's flag file `share-picker.flag` (beside the exe) was touched in the last FLAG_FRESH, and a browser share
+/// indicator bar ("... is sharing your screen") is a visible top-level window of another process (EnumWindows, read only; any thread).
+fn share_signals() -> (bool, bool) {
+    let flag = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("share-picker.flag")))
+        .and_then(|f| std::fs::metadata(f).ok()).and_then(|m| m.modified().ok())
+        .and_then(|t| t.elapsed().ok()).map_or(false, |age| age < share::FLAG_FRESH);
+    (flag, share_bar_open())
+}
+
 #[cfg(windows)]
-fn picker_open() -> bool {
+fn share_bar_open() -> bool {
     #[link(name = "user32")]
     extern "system" {
         fn EnumWindows(f: extern "system" fn(isize, isize) -> i32, l: isize) -> i32;
@@ -153,7 +161,7 @@ fn picker_open() -> bool {
             if pid != seek.me && IsWindowVisible(h) != 0 {
                 let mut buf = [0u16; 160];
                 let n = GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32);
-                if n > 0 && share::is_picker(&String::from_utf16_lossy(&buf[..n as usize])) {
+                if n > 0 && share::is_share_bar(&String::from_utf16_lossy(&buf[..n as usize])) {
                     seek.found = true;
                     return 0;
                 }
@@ -166,7 +174,7 @@ fn picker_open() -> bool {
     seek.found
 }
 #[cfg(not(windows))]
-fn picker_open() -> bool { false }
+fn share_bar_open() -> bool { false }
 
 /// Shrink to the strip in the bottom-left corner of the work area, remembering where the window was (never written to window.json).
 fn collapse(w: &WebviewWindow) {
@@ -372,7 +380,8 @@ fn main() {
                     loop {
                         std::thread::sleep(std::time::Duration::from_millis(250));
                         let now = std::time::Instant::now();
-                        let act = st.step(now, picker_open());
+                        let (picker, bar) = share_signals();
+                        let act = st.step(now, picker, bar);
                         SHARE_QUIET.store(st.quiet(now), Ordering::SeqCst);
                         let w2 = share_w.clone();
                         match act {
