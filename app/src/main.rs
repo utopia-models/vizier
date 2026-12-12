@@ -24,10 +24,11 @@
 
 use std::sync::atomic::{AtomicBool, AtomicI8, Ordering};
 use std::sync::Mutex;
-use tauri::{Manager, PhysicalPosition, PhysicalSize, WebviewWindow, WindowEvent};
+use tauri::{LogicalSize, Manager, PhysicalPosition, PhysicalSize, WebviewWindow, WindowEvent};
 
 mod hit;
 mod park;
+mod share;
 
 /// Bottom-left of the primary monitor, half its width and half its height, clipped to its work area (so it never sits under the taskbar).
 fn slot(w: &WebviewWindow) -> Option<(PhysicalPosition<i32>, PhysicalSize<u32>)> {
@@ -125,13 +126,83 @@ fn win_ctl(app: tauri::AppHandle, action: String) -> Result<bool, String> {
     }
 }
 
+/// A browser screen-share picker is open, or the first seconds of a share are running (share.rs): the window is a small strip and
+/// makes no move, resize, show or topmost change. Written by the share thread, read by the keeper and the blur handler.
+static SHARE_QUIET: AtomicBool = AtomicBool::new(false);
+static SHARE_COLLAPSED: AtomicBool = AtomicBool::new(false);
+static BEFORE_SHARE: Mutex<Option<(PhysicalPosition<i32>, PhysicalSize<u32>)>> = Mutex::new(None);
+const STRIP_W: u32 = 420;
+const STRIP_H: u32 = 44;
+
+/// Is a screen-share picker window of another process open (EnumWindows, read only; any thread).
+#[cfg(windows)]
+fn picker_open() -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumWindows(f: extern "system" fn(isize, isize) -> i32, l: isize) -> i32;
+        fn GetWindowThreadProcessId(h: isize, pid: *mut u32) -> u32;
+        fn IsWindowVisible(h: isize) -> i32;
+        fn GetWindowTextW(h: isize, buf: *mut u16, n: i32) -> i32;
+    }
+    struct Seek { me: u32, found: bool }
+    extern "system" fn each(h: isize, l: isize) -> i32 {
+        let seek = unsafe { &mut *(l as *mut Seek) };
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(h, &mut pid);
+            if pid != seek.me && IsWindowVisible(h) != 0 {
+                let mut buf = [0u16; 160];
+                let n = GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32);
+                if n > 0 && share::is_picker(&String::from_utf16_lossy(&buf[..n as usize])) {
+                    seek.found = true;
+                    return 0;
+                }
+            }
+        }
+        1
+    }
+    let mut seek = Seek { me: std::process::id(), found: false };
+    unsafe { EnumWindows(each, &mut seek as *mut Seek as isize) };
+    seek.found
+}
+#[cfg(not(windows))]
+fn picker_open() -> bool { false }
+
+/// Shrink to the strip in the bottom-left corner of the work area, remembering where the window was (never written to window.json).
+fn collapse(w: &WebviewWindow) {
+    let (Ok(p), Ok(s)) = (w.outer_position(), w.outer_size()) else { return };
+    let Some(m) = w.primary_monitor().ok().flatten() else { return };
+    let (pos, size, wa) = (*m.position(), *m.size(), *m.work_area());
+    if let Ok(mut g) = BEFORE_SHARE.lock() {
+        if g.is_none() {
+            *g = Some((p, s));
+        }
+    }
+    SHARE_COLLAPSED.store(true, Ordering::SeqCst);
+    let bottom = (wa.position.y + wa.size.height as i32).min(pos.y + size.height as i32);
+    let _ = w.set_min_size(Some(PhysicalSize::new(STRIP_W, STRIP_H)));
+    let _ = w.set_size(PhysicalSize::new(STRIP_W, STRIP_H));
+    let _ = w.set_position(PhysicalPosition::new(pos.x, bottom - STRIP_H as i32));
+}
+
+/// Back to where the window was before the picker, and its normal minimum size.
+fn uncollapse(w: &WebviewWindow) {
+    let before = BEFORE_SHARE.lock().ok().and_then(|mut g| g.take());
+    let _ = w.set_min_size(Some(LogicalSize::new(480.0, 270.0)));
+    if let Some((p, s)) = before {
+        let _ = w.set_size(s);
+        let _ = w.set_position(p);
+    }
+    SHARE_COLLAPSED.store(false, Ordering::SeqCst);
+}
+
 /// Put the window back at the top of the topmost band (HWND_TOPMOST): another topmost window, or a click on the browser,
 /// must never leave Vizier behind it. One SetWindowPos(HWND_TOPMOST, SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOSIZE) re-stacks it
 /// above the others in the band WITHOUT activating it (UTO-15593). It used to drop TOPMOST and set it again
 /// (set_always_on_top(false) then (true)) on every blur: that re-stack could activate Vizier, so the browser lost the
 /// caret to it in the middle of a call (the focus steal), and each pair was two synchronous UI-thread round trips.
 fn reassert_top(w: &WebviewWindow) {
-    if !want_top() || w.is_minimized().unwrap_or(false) || !w.is_visible().unwrap_or(true) {
+    if SHARE_QUIET.load(Ordering::SeqCst) || !want_top() || w.is_minimized().unwrap_or(false) || !w.is_visible().unwrap_or(true) {
         return;
     }
     top_no_activate(w);
@@ -162,7 +233,7 @@ fn remember_rect(w: &WebviewWindow) {
         return;
     }
     let (Ok(p), Ok(s)) = (w.outer_position(), w.outer_size()) else { return };
-    if p.x <= -30000 || p.y <= -30000 || s.width < MIN_W || s.height < MIN_H {
+    if SHARE_COLLAPSED.load(Ordering::SeqCst) || p.x <= -30000 || p.y <= -30000 || s.width < MIN_W || s.height < MIN_H {
         return;   // -32000,-32000 is where Windows parks a minimized window
     }
     let Some(f) = rect_file() else { return };
@@ -241,6 +312,10 @@ fn main() {
                     let _ = keep.set_content_protected(true);
                 }
                 exclude_all(&keep);
+                // A share picker is open or a share just started (share.rs): no show, move or topmost change now.
+                if SHARE_QUIET.load(Ordering::SeqCst) {
+                    continue;
+                }
                 // Only a window hidden by Alt+V / the tray is left alone; a minimized one (Win+D) is brought back (park.rs).
                 let hidden = !keep.is_visible().unwrap_or(true);
                 if hidden {
@@ -279,6 +354,25 @@ fn main() {
                 }
                 let _ = (drift, ticks);
             });
+            // Screen-share picker: collapse to a strip while it is open, keep still for the share's first seconds (share.rs).
+            if !smoke() {
+                let share_w = w.clone();
+                std::thread::spawn(move || {
+                    let mut st = share::Share::default();
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                        let now = std::time::Instant::now();
+                        let act = st.step(now, picker_open());
+                        SHARE_QUIET.store(st.quiet(now), Ordering::SeqCst);
+                        let w2 = share_w.clone();
+                        match act {
+                            share::Act::Collapse => { SHARE_QUIET.store(true, Ordering::SeqCst); let _ = share_w.run_on_main_thread(move || collapse(&w2)); }
+                            share::Act::Restore => { let _ = share_w.run_on_main_thread(move || uncollapse(&w2)); }
+                            share::Act::None => {}
+                        }
+                    }
+                });
+            }
             #[cfg(windows)]
             grant_media(&w);
             // Click-through: the window ignores the mouse except over the rects the page reports (hit_rects); a page
@@ -339,7 +433,7 @@ fn main() {
                 // Another app took the focus (the browser): Vizier stays in front of it, re-asserted on every blur.
                 WindowEvent::Focused(false) => reassert_top(&pin),
                 WindowEvent::ScaleFactorChanged { .. } => {
-                    if !pin.is_minimized().unwrap_or(false) {
+                    if !pin.is_minimized().unwrap_or(false) && !SHARE_COLLAPSED.load(Ordering::SeqCst) {
                         place(&pin)
                     }
                 }

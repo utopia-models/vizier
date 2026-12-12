@@ -203,3 +203,17 @@ def test_each_armed_call_has_its_own_brief(vz):
     out, none, three = run(v, f)
     assert out[0] == ("# Acme\n## Goal\nsell A",) * 2 + ("ev1",) and out[1][1].endswith("sell B") and out[1][2] == "ev2"
     assert none == "" and "sell C" in three
+
+
+def test_drop_takes_back_an_interim_only(vz):
+    """The STT worker drops an interim that turned out to be the far end heard again by the room mic; a final is never dropped."""
+    v, *_ = vz
+    async def f(c):
+        await c.post("/calls/start", json={"title": "t"}, headers=H)
+        a = await (await c.post("/calls/transcript", json={"speaker": "ME", "text": "could you tell me", "final": False}, headers=H)).json()
+        b = await (await c.post("/calls/transcript", json={"speaker": "ME", "text": "real line", "final": True}, headers=H)).json()
+        await c.post("/calls/transcript", json={"speaker": "ME", "id": a["id"], "drop": True}, headers=H)
+        await c.post("/calls/transcript", json={"speaker": "ME", "id": b["id"], "drop": True}, headers=H)
+        return await (await c.get("/calls/state")).json()
+    st = run(v, f)
+    assert [x["text"] for x in st["transcript"]] == ["real line"]

@@ -2786,6 +2786,11 @@ async def calls_transcript(req):
         return refuse_no_call(req, "transcript")
     if policy_off(CALLS.get("title")) and CALLS.get("active"):
         return capture_refused("transcript", CALLS.get("title"))
+    if b.get("drop") is True and isinstance(b.get("id"), int) and not isinstance(b.get("id"), bool):
+        # the STT worker takes back an interim it drew that turned out to be the far end heard again by the room mic
+        CALLS["transcript"] = [x for x in CALLS["transcript"] if not (x["id"] == b["id"] and not x.get("final"))]
+        _calls_save()
+        return web.json_response({"ok": True, "dropped": b["id"]})
     text = _calls_text(b.get("text"))
     if not text:
         return bad("text is required", 400)

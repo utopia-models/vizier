@@ -7,7 +7,8 @@
 The worker polls GET /calls/media. While a call has a room it asks POST /calls/<id>/token {"role": "stt"} for a hidden,
 subscribe-only token for that room alone (never an agent room), joins, and runs one streaming recognizer per audio track
 (sherpa-onnx, NeMo FastConformer streaming transducer, CPU). Each utterance is one transcript line: its interim text updates
-the same line (`id`), the final closes it. The side is the track's name (`me` -> ME, `them` -> THEM), never a guess. While
+the same line (`id`), the final closes it. The side is the track's name (`me` -> ME, `them` -> THEM), never a guess (Granola's way: microphone = Me, system audio = Them), with one
+exception: a `me` line that repeats a recent `them` line is the speakers heard by the mic, and is dropped. Each track has its own decode worker. While
 audio arrives it POSTs /calls/heartbeat {"source": "THEM:loop"} every ~2 s, so a dead chain shows NOT LISTENING and a quiet
 room does not. When the call ends (or a new call opens) it leaves the room; between calls it holds nothing.
 
@@ -18,17 +19,11 @@ env (or stt.json beside this file):
   VIZIER_WRITE / VIZIER_WRITE_FILE   the server's write secret (X-Vizier-Write)
   VIZIER_LIVEKIT_CLIENT_URL  the LiveKit URL as THIS machine reaches it (default: the URL the server returns)
   VIZIER_STT_MODEL           sherpa-onnx streaming transducer directory (tokens.txt, encoder/decoder/joiner .onnx)
-  VIZIER_STT_ME_PROFILE      a speaker profile json ({"centroid": [...]}, WeSpeaker CAM++): speakerphone mode. The `me` track is then the ONE room
-                             microphone, and each of its finals is scored against this voice: close enough = ME, else THEM (the other side
-                             of the call, coming out of the phone's speaker). Without it every `me` line is ME.
-  VIZIER_STT_SPEAKER_MODEL   the CAM++ onnx (default /opt/voice-v3/models/speaker/wespeaker_en_voxceleb_CAM++.onnx)
-  VIZIER_STT_ME_THRESHOLD    cosine score that counts as the enrolled voice (default 0.5; every score is logged, so the cutoff is tuned from the journal)
-  VIZIER_STT_DUMP_DIR        keep every scored 3 s window of the `me` track there as <ms>-<n>_<score>.npy (re-enroll from the call's own mic:
-                             speaker_enroll.py enroll --dump DIR --min-score S --out tyler.json)
   VIZIER_STT_THREADS (2) · VIZIER_STT_RMS (450: PCM16 RMS that opens an utterance) · VIZIER_STT_MAX_S (8: a segment never runs longer)
   VIZIER_STT_QUIET_S (0.5: how long below the track's noise floor x VIZIER_STT_FLOOR_MULT (1.5) closes a segment; the floor is the 20th
   percentile of the track's RMS over the last 10 s, so a noisy speakerphone room closes on its own pauses, not on the fixed RMS)
-  VIZIER_STT_WIN_S (3: the `me` track is scored per window this long and split into ME / THEM runs where the label flips)
+  VIZIER_STT_ECHO_S (12: a `me` line whose words are >= VIZIER_STT_ECHO_OVERLAP (0.7) found in one `them` line of the last this-many seconds is the
+  far end coming back through the room mic: it is dropped, never shown as ME)
   VIZIER_STT_LAG_LIGHT_S (5: when the decode queue is this far behind, skip interims and decode finals only)
   Every final logs its decode lag (now minus the segment's end). The unit is Type=notify with WatchdogSec: the main loop pings systemd.
 deps: pip install livekit numpy sherpa-onnx
@@ -71,11 +66,9 @@ def cfg() -> dict:
     return {"url": (e("VIZIER_URL") or c.get("url") or "http://127.0.0.1:18787").rstrip("/"), "write": write,
             "livekit_url": e("VIZIER_LIVEKIT_CLIENT_URL") or c.get("livekit_url") or "",
             "model": Path(e("VIZIER_STT_MODEL") or c.get("model") or Path.home() / ".cache/eagle-ears/nemo-streaming-fast-conformer-en-80ms"),
-            "profile": e("VIZIER_STT_ME_PROFILE") or c.get("profile") or "",
-            "speaker_model": e("VIZIER_STT_SPEAKER_MODEL") or "/opt/voice-v3/models/speaker/wespeaker_en_voxceleb_CAM++.onnx",
             "dump_dir": e("VIZIER_STT_DUMP_DIR"),
-            "me_threshold": float(e("VIZIER_STT_ME_THRESHOLD", "0.5")),
-            "win_s": float(e("VIZIER_STT_WIN_S", "3")), "lag_light_s": float(e("VIZIER_STT_LAG_LIGHT_S", "5")),
+            "echo_s": float(e("VIZIER_STT_ECHO_S", "12")), "echo_overlap": float(e("VIZIER_STT_ECHO_OVERLAP", "0.7")),
+            "lag_light_s": float(e("VIZIER_STT_LAG_LIGHT_S", "5")),
             "floor_mult": float(e("VIZIER_STT_FLOOR_MULT", "1.5")),
             "threads": int(e("VIZIER_STT_THREADS", "2")), "rms": float(e("VIZIER_STT_RMS", "450")),
             "quiet": float(e("VIZIER_STT_QUIET_S", "0.5")), "max_s": float(e("VIZIER_STT_MAX_S", "8"))}
@@ -106,140 +99,87 @@ def recognizer(c: dict):
         num_threads=c["threads"], sample_rate=16000, feature_dim=80, decoding_method="greedy_search")
 
 
-class Voice:
-    """Who is speaking on the one room microphone? One CAM++ embedding per `win_s` window (>= 1 s of speech), cosine to the profile's
-    centroid; a segment is split into ME / THEM runs where the window labels flip. Every score is logged. A segment too short to score
-    (< 1 s) is attached to the previous segment's label if that ended under 2 s ago, else it is THEM (never a stale label)."""
-    MIN_S = 1.0
-    STALE_S = 2.0
+WORD = re.compile(r"[a-z0-9']+")
 
-    def __init__(self, c: dict):
-        import numpy as np
-        import sherpa_onnx
-        self.np, self.thr = np, c["me_threshold"]
-        self.win_s = c.get("win_s", 3.0)
-        self.dump = c.get("dump_dir") or ""
-        d = json.loads(Path(c["profile"]).read_text())
-        self.centroid = np.array(d["centroid"], dtype=np.float32)
-        self.centroid /= np.linalg.norm(self.centroid)
-        self.ex = sherpa_onnx.SpeakerEmbeddingExtractor(sherpa_onnx.SpeakerEmbeddingExtractorConfig(
-            model=c["speaker_model"], num_threads=1, provider="cpu"))
-        self.last, self.last_t, self.n = True, 0.0, 0
 
-    def score(self, x) -> float | None:
-        np = self.np
-        if len(x) < self.MIN_S * 16000:
-            return None
-        s = self.ex.create_stream()
-        s.accept_waveform(16000, np.ascontiguousarray(x[-12 * 16000:], dtype=np.float32))
-        s.input_finished()
-        e = np.array(self.ex.compute(s), dtype=np.float32)
-        n = float(np.linalg.norm(e))
-        return float(e @ self.centroid) / n if n else 0.0
+def words(text: str) -> list[str]:
+    return WORD.findall(text.lower())
 
-    def windows(self, x) -> list[tuple[int, int]]:
-        """Equal windows of about win_s covering the segment (k = round(dur / win_s), at least 1)."""
-        n = len(x)
-        k = max(1, int(round(n / 16000 / self.win_s)))
-        return [(n * i // k, n * (i + 1) // k) for i in range(k)]
 
-    def runs(self, x, now: float | None = None) -> list[dict]:
-        """[{label: bool ME, t0, t1 (s), scores}] consecutive same-label windows merged, in order."""
-        np = self.np
+class Echo:
+    """The far end heard again by the room mic. Keeps the words of each recent `them` utterance (its newest text, interim or final);
+    a `me` text is an echo when >= `overlap` of its words (3 or more) are in ONE of them. One utterance at a time, never the union of
+    the last seconds, so Tyler answering with common words is not mistaken for the interviewer."""
+    MIN_WORDS = 3
+
+    def __init__(self, window_s: float, overlap: float):
+        self.window_s, self.overlap, self.them = window_s, overlap, {}   # utterance key -> (monotonic time, set of words)
+
+    def hear_them(self, key: str, text: str, now: float | None = None) -> None:
         now = time.monotonic() if now is None else now
-        out: list[dict] = []
-        for a, b in self.windows(x):
-            sc = self.score(x[a:b])
-            if sc is None:
-                if now - self.last_t <= self.STALE_S:
-                    lab, why = self.last, "short, previous label"
-                else:
-                    lab, why = False, "short, unknown -> THEM"
-                log.info("speaker score none -> %s (%.1f-%.1f s, %s)", "ME" if lab else "THEM", a / 16000, b / 16000, why)
-            else:
-                lab = sc >= self.thr
-                log.info("speaker score %.2f -> %s (%.1f-%.1f s, cutoff %.2f)", sc, "ME" if lab else "THEM", a / 16000, b / 16000, self.thr)
-                self._dump(x[a:b], sc)
-            if out and out[-1]["label"] == lab:
-                out[-1]["t1"] = b / 16000
-                out[-1]["scores"].append(sc)
-            else:
-                out.append({"label": lab, "t0": a / 16000, "t1": b / 16000, "scores": [sc]})
-        self.last, self.last_t = out[-1]["label"], now
-        return out
+        self.them[key] = (now, set(words(text)))
+        for k in [k for k, (t, _) in self.them.items() if now - t > self.window_s * 2]:
+            del self.them[k]
 
-    def _dump(self, x, sc: float) -> None:
-        if not self.dump:
-            return
-        self.n += 1
-        try:   # keep the window (16 kHz float32) so the profile can be re-enrolled from the real call mic: speaker_enroll.py enroll --dump
-            Path(self.dump).mkdir(parents=True, exist_ok=True)
-            self.np.save(Path(self.dump) / f"{int(time.time() * 1000)}-{self.n % 100}_{sc:.2f}.npy", self.np.asarray(x, dtype=self.np.float32))
-        except OSError:
-            pass
+    def is_echo(self, text: str, now: float | None = None) -> bool:
+        now = time.monotonic() if now is None else now
+        w = words(text)
+        if len(w) < self.MIN_WORDS:
+            return False
+        mine = set(w)
+        return any(now - t <= self.window_s and len(mine & ws) / len(mine) >= self.overlap for t, ws in self.them.values())
 
 
-def split_words(res, np_len_s: float, runs: list[dict]) -> list[str]:
-    """The text of each run. Words come from the decoder's token timestamps (a token starting with a space opens a word); without
-    timestamps the words are shared out by the run's length."""
-    toks, ts = list(getattr(res, "tokens", []) or []), list(getattr(res, "timestamps", []) or [])
-    words: list[list] = []   # [start_s, text]
-    if toks and len(toks) == len(ts):
-        for t, w in zip(ts, toks):
-            if w.startswith(" ") or not words:
-                words.append([float(t), w.strip()])
-            else:
-                words[-1][1] += w
-    else:
-        ws = res.text.split()
-        words = [[np_len_s * i / max(1, len(ws)), w] for i, w in enumerate(ws)]
-    texts = [[] for _ in runs]
-    for t, w in words:
-        j = len(runs) - 1
-        for k, r in enumerate(runs):
-            if t < r["t1"]:
-                j = k
-                break
-        texts[j].append(w)
-    return [" ".join(x) for x in texts]
+class Track:
+    """One audio track's decode worker: its own queue, thread and recognizer, so `me` and `them` never wait for each other."""
+
+    def __init__(self, side: str, rec):
+        self.side, self.rec = side, rec
+        self.q: queue.Queue = queue.Queue()
+        self.busy = False
+        self.progress = time.monotonic()   # the thread's last sign of life (the watchdog reads it)
+        self.done_t = 0.0                  # enqueue time of the newest item this thread finished: how far in the audio it has got
+        self.lag = 0.0                     # the newest final's lag (s)
+
+    def idle(self) -> bool:
+        return not (self.busy or not self.q.empty())
 
 
 class Ears:
-    """One recognizer, one utterance state per audio track. Audio in on the loop, decode on a worker thread, lines out through
-    `emit(side, utterance_key, text, final)` (called on the loop)."""
+    """One recognizer, one decode thread and one utterance state per audio track. Audio in on the loop, decode on the track's worker
+    thread, lines out through `emit(side, utterance_key, text, final)` (called on the loop; text None = take the utterance's line back)."""
 
     def __init__(self, c: dict, loop, emit, rec=None):
         import numpy as np
         self.np, self.c, self.loop, self.emit = np, c, loop, emit
-        self.rec = rec or recognizer(c)
-        self.q: queue.Queue = queue.Queue()
+        self.tracks = {side: Track(side, rec or recognizer(c)) for side in SIDES}
         self.n = 0
         self.heard: dict[str, float] = {}   # side -> monotonic time of the last audio frame
-        self.busy = False
-        self.progress = time.monotonic()   # the decode thread's last sign of life (the watchdog reads it)
-        self.voice = None
-        if c.get("profile"):
-            try:
-                self.voice = Voice(c)
-                log.info("speakerphone mode: the `me` track is split ME / THEM by voice per %.0f s window, cutoff %.2f (%s)",
-                         self.voice.win_s, self.voice.thr, Path(c["profile"]).name)
-            except Exception as e:  # noqa: BLE001 - no profile / no model: every `me` line stays ME
-                log.warning("no speaker profile (%s): `me` lines are all ME", e)
-        threading.Thread(target=self.work, name="decode", daemon=True).start()
+        self.echo = Echo(c.get("echo_s", 12.0), c.get("echo_overlap", 0.7))
+        for t in self.tracks.values():
+            threading.Thread(target=self.work, args=(t,), name=f"decode-{t.side}", daemon=True).start()
 
     def put(self, op: str, u: dict, f) -> None:
-        self.q.put((op, u, f, time.monotonic()))
+        self.tracks[u["side"]].q.put((op, u, f, time.monotonic()))
+
+    @property
+    def busy(self) -> bool:
+        return any(not t.idle() for t in self.tracks.values())
+
+    @property
+    def lag(self) -> float:
+        return max(t.lag for t in self.tracks.values())
 
     def stalled(self, after: float = 45.0) -> bool:
-        return (self.busy or not self.q.empty()) and time.monotonic() - self.progress > after
+        return any(not t.idle() and time.monotonic() - t.progress > after for t in self.tracks.values())
 
     async def drain(self, timeout: float) -> bool:
         """Wait until every queued segment is decoded and emitted (or the timeout)."""
         end = time.monotonic() + timeout
-        while (self.busy or not self.q.empty()) and time.monotonic() < end:
+        while self.busy and time.monotonic() < end:
             await asyncio.sleep(0.1)
-        await asyncio.sleep(0)   # the loop callbacks the worker scheduled
-        return not (self.busy or not self.q.empty())
+        await asyncio.sleep(0)   # the loop callbacks the workers scheduled
+        return not self.busy
 
     def floor(self, s: dict, now: float, rms: float) -> float | None:
         """The track's noise floor: the 20th percentile of its frame RMS over the last 10 s (recomputed every 20 frames)."""
@@ -285,15 +225,18 @@ class Ears:
             self.put("close", u, None)
             s["u"] = None
 
-    def work(self) -> None:
-        np = self.np
+    def is_echo(self, u: dict, text: str) -> bool:
+        return u["side"] == "me" and self.echo.is_echo(text, u["t0"])
+
+    def work(self, tr: Track) -> None:
         streams: dict[str, tuple] = {}
+        rec = tr.rec
         while True:
-            op, u, f, t_enq = self.q.get()
-            self.busy, self.progress = True, time.monotonic()
+            op, u, f, t_enq = tr.q.get()
+            tr.busy, tr.progress = True, time.monotonic()
             try:
                 if op == "open":
-                    streams[u["key"]] = (self.rec.create_stream(), [""])
+                    streams[u["key"]] = (rec.create_stream(), [""])
                 st = streams.get(u["key"])
                 if st is None:
                     continue
@@ -307,54 +250,52 @@ class Ears:
                 if light and op != "close":
                     continue
                 t_dec = time.monotonic()
-                while self.rec.is_ready(stream):
-                    self.rec.decode_stream(stream)
+                while rec.is_ready(stream):
+                    rec.decode_stream(stream)
                 if op == "close":
                     streams.pop(u["key"], None)
-                    res = self.rec.get_result_all(stream)
+                    res = rec.get_result_all(stream)
                     text = res.text.strip()
                     if text:
-                        self.finish(u, res, text, time.monotonic() - t_dec)
+                        self.finish(tr, u, text, time.monotonic() - t_dec)
                     else:
                         log.info("line %s empty (lag %.1f s)", u["key"], time.monotonic() - u.get("end", time.monotonic()))
                 else:
-                    text = self.rec.get_result(stream).strip()
+                    text = rec.get_result(stream).strip()
                     if text and text != last[0]:
                         last[0] = text
+                        if u["side"] == "them":
+                            self.echo.hear_them(u["key"], text, u["t0"])
+                        elif self.is_echo(u, text):
+                            continue   # the far end through the mic: not drawn, not even as an interim
                         self.loop.call_soon_threadsafe(self.emit, u["side"], u["key"], text, False)
+                        u["shown"] = True
             except Exception:  # noqa: BLE001
                 log.exception("decode")
             finally:
-                self.busy, self.progress = False, time.monotonic()
+                tr.done_t = max(tr.done_t, t_enq)
+                tr.busy, tr.progress = False, time.monotonic()
 
-    def finish(self, u: dict, res, text: str, dec_s: float) -> None:
-        """A closed segment's text becomes one line, or, on the speakerphone `me` track, one line per ME/THEM run."""
-        np = self.np
-        audio = np.concatenate(u["buf"])
-        dur = len(audio) / 16000
+    def finish(self, tr: Track, u: dict, text: str, dec_s: float) -> None:
+        """A closed segment's text becomes one line on its own track's side, unless it is the far end heard again by the mic."""
+        dur = sum(len(b) for b in u["buf"]) / 16000
         side = u["side"]
-        lines = [(side, text)]
-        if self.voice and side == "me":
-            runs = self.voice.runs(audio, u.get("end"))
-            texts = split_words(res, dur, runs)
-            lines = [("me" if r["label"] else "them", t) for r, t in zip(runs, texts) if t]
-            if len(lines) > 1:
-                # merge a run that lost its words into its neighbour: adjacent same-side lines are one line
-                merged: list[tuple[str, str]] = []
-                for sd, t in lines:
-                    if merged and merged[-1][0] == sd:
-                        merged[-1] = (sd, merged[-1][1] + " " + t)
-                    else:
-                        merged.append((sd, t))
-                lines = merged
-            if not lines:
-                lines = [("them", text)]
-        for i, (sd, t) in enumerate(lines):
-            key = u["key"] if i == 0 else f"{u['key']}.{i}"
-            self.loop.call_soon_threadsafe(self.emit, sd, key, t, True)
-        lag = time.monotonic() - u.get("end", time.monotonic())
-        log.info("line %s %s audio %.1f s decode %.1f s (rtf %.2f) lag %.1f s -> %s", u["key"], "+".join(sd.upper() for sd, _ in lines),
-                 dur, dec_s, dec_s / dur if dur else 0.0, lag, text[:60])
+        if side == "them":
+            self.echo.hear_them(u["key"], text, u["t0"])
+        else:
+            other = self.tracks["them"]
+            end = time.monotonic() + 4.0   # the `them` track must have decoded what played before this line, or its text is not known yet
+            while other.done_t < u.get("end", 0) and not other.idle() and time.monotonic() < end:
+                time.sleep(0.05)
+        if self.is_echo(u, text):
+            if u.get("shown"):
+                self.loop.call_soon_threadsafe(self.emit, side, u["key"], None, True)   # an interim was drawn: take it back
+            log.info("line %s ME dropped: echo of THEM (%s)", u["key"], text[:60])
+        else:
+            self.loop.call_soon_threadsafe(self.emit, side, u["key"], text, True)
+        tr.lag = time.monotonic() - u.get("end", time.monotonic())
+        log.info("line %s %s audio %.1f s decode %.1f s (rtf %.2f) lag %.1f s -> %s", u["key"], side.upper(), dur, dec_s,
+                 dec_s / dur if dur else 0.0, tr.lag, text[:60])
 
 
 class Poster:
@@ -386,7 +327,7 @@ class Poster:
         if self.task:
             self.task.cancel()
         for key, (side, text, final) in list(self.pending.items()):
-            if final:
+            if final and text is not None:
                 self.spill(side, text)
         self.pending.clear()
 
@@ -408,6 +349,16 @@ class Poster:
                 continue
             key = next(iter(self.pending))
             side, text, final = self.pending[key]
+            if text is None:   # take back the utterance's drawn interim (it turned out to be the far end heard by the mic)
+                self.pending.pop(key, None)
+                if key in self.ids:
+                    self.posting = True
+                    try:
+                        await loop.run_in_executor(None, api, self.c, "/calls/transcript",
+                                                   {"speaker": SIDES[side], "id": self.ids.pop(key), "drop": True})
+                    finally:
+                        self.posting = False
+                continue
             self.posting = True
             try:
                 body = {"speaker": SIDES[side], "text": text, "final": final}
@@ -556,7 +507,7 @@ async def serve_call(c: dict, call_id: str, ears_factory, wd: Watchdog | None = 
             now = time.monotonic()
             for side, t in list(ears.heard.items()):
                 if now - t < 3:
-                    await loop.run_in_executor(None, api, c, "/calls/heartbeat", {"source": HB_SOURCE[side]})
+                    await loop.run_in_executor(None, api, c, "/calls/heartbeat", {"source": HB_SOURCE[side], "stt_lag": round(ears.lag, 2)})
             st, m = await loop.run_in_executor(None, api, c, "/calls/media")
             if st == 200 and (m.get("call") or {}).get("call_id") != call_id:
                 break   # the call ended, or another one opened
